@@ -49,41 +49,48 @@ jobs:
         id: version
         run: |
           set -euo pipefail
+          git fetch origin --tags
           CUR=$(node -p 'require("./package.json").version')
-          IFS='.' read -r MAJOR MINOR _PATCH <<< "$CUR"
-          NEXT="${MAJOR}.$((MINOR + 1)).0"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CUR"
+          if [ "$PATCH" = "0" ] && ! git rev-parse -q --verify "refs/tags/v${CUR}" >/dev/null; then
+            NEXT="$CUR"
+          else
+            NEXT="${MAJOR}.$((MINOR + 1)).0"
+            npm version "$NEXT" --no-git-tag-version
+          fi
           echo "next=${NEXT}" >> "$GITHUB_OUTPUT"
-          npm version "$NEXT" --no-git-tag-version
           npm run build
 
       - name: Build self-contained release archive
         run: bash .github/scripts/build-bundle.sh /tmp/bundle
 
-      - name: Commit version bump and push tag to main
+      - name: Commit version bump to main if changed
         id: tag
         run: |
           set -euo pipefail
           NEXT="${{ steps.version.outputs.next }}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json package-lock.json
-          git commit -m "Release v${NEXT}"
-          git tag -a "v${NEXT}" -m "Release v${NEXT}"
-          git push origin HEAD:main
-          git push origin "refs/tags/v${NEXT}"
+          if ! git diff --quiet package.json package-lock.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json package-lock.json
+            git commit -m "Release v${NEXT}"
+            git push origin HEAD:main
+          fi
           echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Publish package to npm using Trusted Publishing (OIDC)
-        run: npm publish --provenance --access public --no-audit --no-fund
+        run: npm publish --provenance --access public --no-audit --no-fund --loglevel verbose
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release and tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NEXT="${{ steps.version.outputs.next }}"
+          RELEASE_SHA="${{ steps.tag.outputs.release_sha }}"
           gh release create "v${NEXT}" \
             /tmp/bundle/n8n-nodes-ssh-plus.tar.gz \
             /tmp/bundle/n8n-nodes-ssh-plus.tar.gz.sha256 \
+            --target "$RELEASE_SHA" \
             --title "v${NEXT}" \
             --generate-notes
 
@@ -94,5 +101,7 @@ jobs:
           RELEASE_SHA="${{ steps.tag.outputs.release_sha }}"
           git fetch origin dev
           git checkout -B dev origin/dev
-          git merge --no-ff "$RELEASE_SHA" -m "Merge release v${NEXT} back into dev"
-          git push origin dev
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" HEAD; then
+            git merge --no-ff "$RELEASE_SHA" -m "Merge release v${NEXT} back into dev"
+            git push origin dev
+          fi

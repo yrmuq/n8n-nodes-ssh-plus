@@ -46,7 +46,7 @@ jobs:
   dev-draft:
     name: Update Dev Draft Release
     needs: check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     concurrency:
       group: dev-draft-release
