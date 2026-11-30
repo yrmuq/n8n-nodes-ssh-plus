@@ -1,0 +1,59 @@
+{
+  "name": "7z Encrypted Archive via SSH+",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "authentication": "password",
+        "resource": "command",
+        "operation": "execute",
+        "secretMode": "stdin",
+        "command": "={{ '7z a -mx=3 -p -mhe=on -snl /backups/photos-' + $now.format('yyyy-MM-dd') + '.7z /srv/photos' }}",
+        "cwd": "/",
+        "options": {
+          "enablePassword": true
+        }
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "SSH+",
+      "type": "@yrmuq/n8n-nodes-ssh-plus.sshPlus",
+      "typeVersion": 1,
+      "position": [500, 300],
+      "credentials": {
+        "sshPassword": {
+          "id": "REPLACE_WITH_SSH_PASSWORD_CREDENTIAL_ID",
+          "name": "SSH Backup Server"
+        },
+        "sshPlusPassword": {
+          "id": "REPLACE_WITH_SSH_PLUS_PASSWORD_CREDENTIAL_ID",
+          "name": "7z Archive Password"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "SSH+",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

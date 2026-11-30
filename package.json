@@ -1,0 +1,49 @@
+{
+  "name": "@yrmuq/n8n-nodes-ssh-plus",
+  "version": "1.0.4",
+  "description": "n8n community node (SSH+) for executing SSH commands with a secret passed via stdin or $SSH_SECRET and automatic secret redaction",
+  "keywords": [
+    "n8n-community-node-package"
+  ],
+  "author": "yrmuq",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yrmuq/n8n-nodes-ssh-plus.git"
+  },
+  "homepage": "https://github.com/yrmuq/n8n-nodes-ssh-plus#readme",
+  "bugs": {
+    "url": "https://github.com/yrmuq/n8n-nodes-ssh-plus/issues"
+  },
+  "main": "dist/nodes/SshWithSecretStdin/SshWithSecretStdin.node.js",
+  "scripts": {
+    "build": "tsc && node -e \"const fs=require('fs'),path=require('path'); for (const [s,d] of [['credentials/sshStdinSecret.svg','dist/credentials/sshStdinSecret.svg'],['nodes/SshWithSecretStdin/sshWithSecretStdin.svg','dist/nodes/SshWithSecretStdin/sshWithSecretStdin.svg'],['nodes/SshWithSecretStdin/SshWithSecretStdin.node.json','dist/nodes/SshWithSecretStdin/SshWithSecretStdin.node.json']]) { fs.mkdirSync(path.dirname(d),{recursive:true}); fs.copyFileSync(s,d); }\"",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit"
+  },
+  "files": [
+    "dist"
+  ],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "credentials": [
+      "dist/credentials/SshStdinSecret.credentials.js"
+    ],
+    "nodes": [
+      "dist/nodes/SshWithSecretStdin/SshWithSecretStdin.node.js"
+    ]
+  },
+  "dependencies": {
+    "node-ssh": "^14.0.0"
+  },
+  "peerDependencies": {
+    "n8n-workflow": ">=1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ssh2": "^1.15.0",
+    "n8n-workflow": "^2.49.6",
+    "ssh2": "^1.16.0",
+    "typescript": "^5.7.2"
+  }
+}

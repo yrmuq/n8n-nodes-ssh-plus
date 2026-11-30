@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-test/
+app/
+*.tgz
+*.7z
+.DS_Store

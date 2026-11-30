@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - deps
+  pull_request:
+    branches:
+      - main
+      - dev
+      - deps
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: Typecheck and Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install p7zip-full for 7z integration tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends p7zip-full
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build and run tests
+        run: npm test
+
+  dev-draft:
+    name: Update Dev Draft Release
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dev-draft-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build self-contained bundle
+        run: bash .github/scripts/build-bundle.sh /tmp/bundle
+
+      - name: Create or update tagless dev draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p 'require("./package.json").version')
+          REPO="${{ github.repository }}"
+          SHA="${{ github.sha }}"
+          BODY="Automated dev draft build for commit \`${SHA}\` (current manifest version \`${VERSION}\`)."
+
+          EXISTING_ID=$(gh api "repos/${REPO}/releases" --jq '[.[] | select(.draft == true)][0].id // empty')
+          PAYLOAD=$(node -e '
+            console.log(JSON.stringify({
+              tag_name: "dev-draft",
+              target_commitish: process.argv[1],
+              name: `Dev Draft (v${process.argv[2]})`,
+              body: process.argv[3],
+              draft: true,
+              prerelease: true,
+            }));
+          ' "$SHA" "$VERSION" "$BODY")
+
+          if [ -n "$EXISTING_ID" ]; then
+            RELEASE_JSON=$(printf '%s' "$PAYLOAD" | gh api -X PATCH "repos/${REPO}/releases/${EXISTING_ID}" --input -)
+          else
+            RELEASE_JSON=$(printf '%s' "$PAYLOAD" | gh api -X POST "repos/${REPO}/releases" --input -)
+          fi
+
+          RELEASE_ID=$(printf '%s' "$RELEASE_JSON" | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).id')
+          UPLOAD_URL=$(printf '%s' "$RELEASE_JSON" | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).upload_url.replace(/\{\?.*$/, "")')
+
+          ASSET_IDS=$(gh api "repos/${REPO}/releases/${RELEASE_ID}/assets" --jq '.[].id')
+          for AID in $ASSET_IDS; do
+            gh api -X DELETE "repos/${REPO}/releases/assets/${AID}" >/dev/null
+          done
+
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/gzip" \
+            --data-binary "@/tmp/bundle/n8n-nodes-ssh-plus.tar.gz" \
+            "${UPLOAD_URL}?name=n8n-nodes-ssh-plus.tar.gz" >/dev/null
+
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: text/plain" \
+            --data-binary "@/tmp/bundle/n8n-nodes-ssh-plus.tar.gz.sha256" \
+            "${UPLOAD_URL}?name=n8n-nodes-ssh-plus.tar.gz.sha256" >/dev/null

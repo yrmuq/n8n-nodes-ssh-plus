@@ -1,0 +1,83 @@
+name: Dependencies
+
+on:
+  pull_request_target:
+    branches:
+      - deps
+  push:
+    branches:
+      - main
+
+jobs:
+  automerge-dependabot:
+    name: Auto-merge Dependabot PRs to deps
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.base.ref == 'deps'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: write
+    steps:
+      - name: Enable auto-merge on PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --merge "$PR_URL"
+
+  sync-main-to-deps:
+    name: Integrate main into deps
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sync-main-to-deps
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge main into deps
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main deps
+          git checkout -B deps origin/deps
+
+          if git merge --no-edit --no-ff origin/main; then
+            git push origin deps
+            exit 0
+          fi
+
+          CONFLICTS=$(git diff --name-only --diff-filter=U)
+          NON_VERSION_CONFLICTS=$(printf '%s\n' "$CONFLICTS" | grep -Ev '^(package\.json|package-lock\.json)$' || true)
+          if [ -n "$NON_VERSION_CONFLICTS" ]; then
+            echo "Non-version merge conflicts integrating main into deps:"
+            echo "$NON_VERSION_CONFLICTS"
+            exit 1
+          fi
+
+          MAIN_VER=$(git show origin/main:package.json | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
+          git checkout --ours package.json package-lock.json
+          node -e '
+            const fs = require("fs");
+            const ver = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = ver;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            lock.version = ver;
+            if (lock.packages && lock.packages[""]) {
+              lock.packages[""].version = ver;
+            }
+            fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
+          ' "$MAIN_VER"
+          git add package.json package-lock.json
+          git commit --no-edit
+          git push origin deps
