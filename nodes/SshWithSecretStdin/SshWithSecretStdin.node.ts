@@ -1,3 +1,4 @@
+import { NodeFailure, formatFailure } from './errors';
 import * as path from 'node:path';
 import type { Readable } from 'node:stream';
 import type {
@@ -591,16 +592,21 @@ export class SshWithSecretStdin implements INodeType {
 
 		const authentication = this.getNodeParameter('authentication', 0) as string;
 		if (authentication !== 'password' && authentication !== 'privateKey') {
-			throw new NodeOperationError(this.getNode(), 'Invalid SSH Authentication method.');
+			throw new NodeOperationError(this.getNode(), '[SSH-014] Invalid SSH Authentication method.');
 		}
 
 		const resource = this.getNodeParameter('resource', 0, 'command') as string;
 		if (resource !== 'command' && resource !== 'file') {
-			throw new NodeOperationError(this.getNode(), 'Invalid Resource.');
+			throw new NodeOperationError(this.getNode(), '[SSH-015] Invalid Resource.');
 		}
 
 		const sshCredentialName = authentication === 'password' ? 'sshPassword' : 'sshPrivateKey';
-		const sshCredentials = (await this.getCredentials(sshCredentialName)) as Record<string, unknown>;
+		let sshCredentials: Record<string, unknown>;
+		try {
+			sshCredentials = await this.getCredentials(sshCredentialName);
+		} catch (error) {
+			throw new NodeOperationError(this.getNode(), formatFailure(error, 'Could not load the SSH credential.', 'SSH-034'));
+		}
 		const baseSecretsToRedact = expandSecretsForRedaction(undefined, sshCredentials);
 
 		let cachedStdinSecret: string | undefined;
@@ -610,6 +616,7 @@ export class SshWithSecretStdin implements INodeType {
 
 		for (let i = 0; i < items.length; i++) {
 			let hostKeyMismatch = false;
+			let failureCode = 'SSH-040';
 			let activeSecrets = cachedSecretsToRedact;
 			const ssh = new NodeSSH();
 			let sftp: SFTPWrapper | undefined;
@@ -625,9 +632,7 @@ export class SshWithSecretStdin implements INodeType {
 				if (resource === 'command') {
 					const operation = this.getNodeParameter('operation', i, 'execute') as string;
 					if (!COMMAND_OPERATIONS.has(operation)) {
-						throw new NodeOperationError(this.getNode(), 'Invalid Command operation.', {
-							itemIndex: i,
-						});
+						throw new NodeFailure('SSH-016', 'Invalid Command operation.');
 					}
 
 					const enablePassword = Boolean(
@@ -636,6 +641,7 @@ export class SshWithSecretStdin implements INodeType {
 					let stdinSecret: string | undefined;
 					if (enablePassword) {
 						if (cachedStdinSecret === undefined) {
+							failureCode = 'SSH-035';
 							const stdinCredentials = (await this.getCredentials('sshPlusPassword')) as Record<
 								string,
 								unknown
@@ -643,15 +649,14 @@ export class SshWithSecretStdin implements INodeType {
 							activeSecrets = expandSecretsForRedaction(stdinCredentials.value, sshCredentials);
 							cachedSecretsToRedact = activeSecrets;
 							cachedStdinSecret = validateStdinSecret(stdinCredentials.value);
+							failureCode = 'SSH-040';
 						}
 						stdinSecret = cachedStdinSecret;
 					}
 
 					const command = this.getNodeParameter('command', i) as string;
 					if (typeof command !== 'string' || command.trim().length === 0) {
-						throw new NodeOperationError(this.getNode(), 'Command must not be empty.', {
-							itemIndex: i,
-						});
+						throw new NodeFailure('SSH-017', 'Command must not be empty.');
 					}
 
 					const rawCwd = this.getNodeParameter('cwd', i, '') as string;
@@ -662,9 +667,7 @@ export class SshWithSecretStdin implements INodeType {
 						? (this.getNodeParameter('secretMode', i, 'stdin') as string)
 						: 'stdin';
 					if (secretMode !== 'stdin' && secretMode !== 'env') {
-						throw new NodeOperationError(this.getNode(), 'Invalid "Pass Secret As" mode.', {
-							itemIndex: i,
-						});
+						throw new NodeFailure('SSH-018', 'Invalid "Pass Secret As" mode.');
 					}
 
 					const commandTimeoutMs = parseOptionalTimeoutSeconds(
@@ -688,6 +691,7 @@ export class SshWithSecretStdin implements INodeType {
 						},
 					});
 
+					failureCode = 'SSH-036';
 					await ssh.connect(connectConfig);
 
 					const execOptions: SSHExecCommandOptions = {};
@@ -705,11 +709,12 @@ export class SshWithSecretStdin implements INodeType {
 						stdinSecret !== undefined
 							? buildRemoteCommand(command, secretMode as 'stdin' | 'env')
 							: command;
+					failureCode = 'SSH-037';
 					const result = await ssh.execCommand(remoteCommand, execOptions);
 
 					if (result.code !== 0) {
-						throw new NodeOperationError(
-							this.getNode(),
+						throw new NodeFailure(
+							result.signal ? 'SSH-032' : 'SSH-031',
 							buildRemoteCommandErrorMessage(result.code, result.signal, {
 								stdout: result.stdout,
 								stderr: result.stderr,
@@ -717,7 +722,6 @@ export class SshWithSecretStdin implements INodeType {
 								includeStderr: includeStderrOnError,
 								secrets: activeSecrets,
 							}),
-							{ itemIndex: i },
 						);
 					}
 
@@ -734,9 +738,7 @@ export class SshWithSecretStdin implements INodeType {
 				} else {
 					const operation = this.getNodeParameter('operation', i, 'upload') as string;
 					if (!FILE_OPERATIONS.has(operation)) {
-						throw new NodeOperationError(this.getNode(), 'Invalid File operation.', {
-							itemIndex: i,
-						});
+						throw new NodeFailure('SSH-019', 'Invalid File operation.');
 					}
 
 					const operationTimeoutMs = parseOptionalTimeoutSeconds(
@@ -754,8 +756,11 @@ export class SshWithSecretStdin implements INodeType {
 						},
 					});
 
+					failureCode = 'SSH-036';
 					await ssh.connect(connectConfig);
+					failureCode = 'SSH-038';
 					sftp = await ssh.requestSFTP();
+					failureCode = 'SSH-039';
 					const activeSftp = sftp;
 
 					const runSftp = async (): Promise<INodeExecutionData[]> => {
@@ -817,7 +822,7 @@ export class SshWithSecretStdin implements INodeType {
 								'data',
 							) as string;
 							if (!binaryPropertyName.trim()) {
-								throw new Error('Put Output File in Field must not be empty.');
+								throw new NodeFailure('SSH-029', 'Put Output File in Field must not be empty.');
 							}
 							const explicitFileName = (
 								this.getNodeParameter('options.fileName', i, '') as string
@@ -825,10 +830,10 @@ export class SshWithSecretStdin implements INodeType {
 
 							const stats = await sftpStatOptional(activeSftp, remotePath, true);
 							if (!stats) {
-								throw new Error(`Remote file "${remotePath}" does not exist.`);
+								throw new NodeFailure('SSH-026', `Remote file "${remotePath}" does not exist.`);
 							}
 							if (stats.isDirectory()) {
-								throw new Error(`Remote path "${remotePath}" is a directory, not a file.`);
+								throw new NodeFailure('SSH-030', `Remote path "${remotePath}" is a directory, not a file.`);
 							}
 
 							const outputFileName = explicitFileName || path.posix.basename(remotePath) || 'file';
@@ -927,7 +932,11 @@ export class SshWithSecretStdin implements INodeType {
 					returnItems.push(...sftpResults);
 				}
 			} catch (error) {
-				const safeMessage = sanitizeErrorMessage(error, activeSecrets, hostKeyMismatch);
+				const safeMessage = formatFailure(
+					error,
+					sanitizeErrorMessage(error, activeSecrets, hostKeyMismatch),
+					hostKeyMismatch ? 'SSH-033' : failureCode,
+				);
 				if (this.continueOnFail()) {
 					returnItems.push({
 						json: {

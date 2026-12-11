@@ -945,7 +945,7 @@ describe('SshWithSecretStdin node integration', () => {
 				),
 			(err: unknown) => {
 				assert.ok(err instanceof NodeOperationError);
-				assert.equal(err.message, 'Remote SSH command failed with exit code 23.');
+				assert.equal(err.message, '[SSH-031] Remote SSH command failed with exit code 23.');
 				return true;
 			},
 		);
@@ -970,7 +970,7 @@ describe('SshWithSecretStdin node integration', () => {
 				assert.ok(err instanceof NodeOperationError);
 				assert.equal(
 					err.message,
-					'Remote SSH command failed with exit code 23.\nstderr:\nSTDERR:[REDACTED]',
+					'[SSH-031] Remote SSH command failed with exit code 23.\nstderr:\nSTDERR:[REDACTED]',
 				);
 				assert.ok(!err.message.includes(leakedSecret));
 				return true;
@@ -997,7 +997,7 @@ describe('SshWithSecretStdin node integration', () => {
 				assert.ok(err instanceof NodeOperationError);
 				assert.equal(
 					err.message,
-					'Remote SSH command failed with exit code 23.\nstdout:\nSTDOUT:[REDACTED]',
+					'[SSH-031] Remote SSH command failed with exit code 23.\nstdout:\nSTDOUT:[REDACTED]',
 				);
 				assert.ok(!err.message.includes(leakedSecret));
 				return true;
@@ -1026,7 +1026,7 @@ describe('SshWithSecretStdin node integration', () => {
 		assert.deepEqual(cofResult[0][0], {
 			json: {
 				error:
-					'Remote SSH command failed with exit code 23.\nstderr:\nSTDERR:[REDACTED]\nstdout:\nSTDOUT:[REDACTED]',
+					'[SSH-031] Remote SSH command failed with exit code 23.\nstderr:\nSTDERR:[REDACTED]\nstdout:\nSTDOUT:[REDACTED]',
 			},
 			pairedItem: { item: 0 },
 		});

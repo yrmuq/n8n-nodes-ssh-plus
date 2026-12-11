@@ -1,3 +1,4 @@
+import { NodeFailure } from './errors';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Config } from 'node-ssh';
 
@@ -14,10 +15,11 @@ const PEM_BODY_LINE_LENGTH = 64;
  */
 export function validateStdinSecret(rawValue: unknown): string {
 	if (typeof rawValue !== 'string' || rawValue.length === 0 || rawValue.trim().length === 0) {
-		throw new Error('SSH+ Password "Value" must be a non-empty single line.');
+		throw new NodeFailure('SSH-001', 'SSH+ Password "Value" must be a non-empty single line.');
 	}
 	if (DISALLOWED_SECRET_CHARS_RE.test(rawValue)) {
-		throw new Error(
+		throw new NodeFailure(
+			'SSH-002',
 			'SSH+ Password "Value" must be a single line and must not contain newline or NUL characters.',
 		);
 	}
@@ -30,12 +32,12 @@ export function validateStdinSecret(rawValue: unknown): string {
  */
 export function parseSha256Fingerprint(rawFingerprint: unknown): Buffer {
 	if (typeof rawFingerprint !== 'string') {
-		throw new Error('Host Key Fingerprint is required.');
+		throw new NodeFailure('SSH-003', 'Host Key Fingerprint is required.');
 	}
 
 	const trimmed = rawFingerprint.trim();
 	if (trimmed.length === 0) {
-		throw new Error('Host Key Fingerprint is required.');
+		throw new NodeFailure('SSH-003', 'Host Key Fingerprint is required.');
 	}
 
 	const prefixMatch = trimmed.match(/^([a-zA-Z0-9_-]+):(.*)$/);
@@ -45,7 +47,8 @@ export function parseSha256Fingerprint(rawFingerprint: unknown): Buffer {
 		if (algorithm === 'sha256') {
 			body = prefixMatch[2].trim();
 		} else if (!/^[0-9a-fA-F]{2}$/.test(prefixMatch[1])) {
-			throw new Error(
+			throw new NodeFailure(
+				'SSH-004',
 				'Unsupported Host Key Fingerprint format. Expected a SHA-256 fingerprint (e.g. "SHA256:...").',
 			);
 		}
@@ -67,7 +70,8 @@ export function parseSha256Fingerprint(rawFingerprint: unknown): Buffer {
 		}
 	}
 
-	throw new Error(
+	throw new NodeFailure(
+		'SSH-005',
 		'Invalid Host Key Fingerprint. Provide a valid SHA-256 fingerprint (OpenSSH "SHA256:<base64>" or 64 hex characters).',
 	);
 }
@@ -160,7 +164,7 @@ export function parseOptionalTimeoutSeconds(rawValue: unknown, fieldLabel: strin
 	}
 	const seconds = typeof rawValue === 'number' ? rawValue : Number(rawValue);
 	if (!Number.isFinite(seconds) || seconds < 0) {
-		throw new Error(`${fieldLabel} must be a non-negative number of seconds.`);
+		throw new NodeFailure('SSH-006', `${fieldLabel} must be a non-negative number of seconds.`);
 	}
 	if (seconds === 0) {
 		return undefined;
@@ -170,7 +174,7 @@ export function parseOptionalTimeoutSeconds(rawValue: unknown, fieldLabel: strin
 		return 1;
 	}
 	if (ms > MAX_TIMEOUT_MS) {
-		throw new Error(`${fieldLabel} exceeds maximum supported timeout.`);
+		throw new NodeFailure('SSH-007', `${fieldLabel} exceeds maximum supported timeout.`);
 	}
 	return ms;
 }
@@ -198,7 +202,7 @@ export async function withOperationTimeout<T>(
 					try {
 						onTimeout();
 					} finally {
-						reject(new Error(`${operationLabel} timed out after ${timeoutMs}ms.`));
+						reject(new NodeFailure('SSH-008', `${operationLabel} timed out after ${timeoutMs}ms.`));
 					}
 				}, timeoutMs);
 			}),
@@ -361,18 +365,18 @@ export function buildSshConnectConfig(input: SshCredentialInput): Config {
 
 	const host = typeof credentials.host === 'string' ? credentials.host.trim() : '';
 	if (!host) {
-		throw new Error('SSH credential "Host" must not be empty.');
+		throw new NodeFailure('SSH-009', 'SSH credential "Host" must not be empty.');
 	}
 
 	const username = typeof credentials.username === 'string' ? credentials.username : '';
 	if (!username) {
-		throw new Error('SSH credential "Username" must not be empty.');
+		throw new NodeFailure('SSH-010', 'SSH credential "Username" must not be empty.');
 	}
 
 	const rawPort = credentials.port ?? 22;
 	const port = typeof rawPort === 'number' ? rawPort : Number(rawPort);
 	if (!Number.isInteger(port) || port < 1 || port > 65535) {
-		throw new Error('SSH credential "Port" must be a valid TCP port (1-65535).');
+		throw new NodeFailure('SSH-011', 'SSH credential "Port" must be a valid TCP port (1-65535).');
 	}
 
 	const baseConfig: Config = {
@@ -395,7 +399,7 @@ export function buildSshConnectConfig(input: SshCredentialInput): Config {
 
 	if (authentication === 'password') {
 		if (typeof credentials.password !== 'string') {
-			throw new Error('SSH Password credential "Password" must be a string.');
+			throw new NodeFailure('SSH-012', 'SSH Password credential "Password" must be a string.');
 		}
 		return {
 			...baseConfig,
@@ -405,7 +409,7 @@ export function buildSshConnectConfig(input: SshCredentialInput): Config {
 
 	const rawPrivateKey = typeof credentials.privateKey === 'string' ? credentials.privateKey : '';
 	if (!rawPrivateKey.trim()) {
-		throw new Error('SSH Private Key credential "Private Key" must not be empty.');
+		throw new NodeFailure('SSH-013', 'SSH Private Key credential "Private Key" must not be empty.');
 	}
 
 	const privateKeyConfig: Config = {
