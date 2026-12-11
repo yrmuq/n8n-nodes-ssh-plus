@@ -63,6 +63,7 @@ for (const pull of openPulls().filter((entry) => entry.head.sha === sha && !entr
   const files = api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp').flat();
   if (!files.length) continue;
   if (dependabot && !approvedDependabotDiff(pull, files)) continue;
+  if (dependabot && !runs("trivy.yml").some((run) => run.event === "pull_request")) continue;
   const trivyFix = ours && /^automation\/trivy-[a-f0-9]{12}$/.test(branch);
   if (trivyFix && (!pull.body?.includes('npm update: non-major') ||
       !approvedDependabotDiff(pull, files) || !verifiedTrivy(pull))) continue;

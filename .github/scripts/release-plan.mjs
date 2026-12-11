@@ -44,7 +44,21 @@ function weeklySelection() {
 }
 
 function verifyDevScan(source) {
+  const previous = git('rev-parse', `${source}^1`);
   const dev = git('rev-parse', `${source}^2`);
+  if (previous !== event.before || changed(git('merge-base', previous, dev), previous)) {
+    throw new Error('Merge first parent must be the previous main tip, with its program changes integrated into dev');
+  }
+  const pulls = JSON.parse(api('pulls?state=open&per_page=100', '--paginate', '--slurp')).flat();
+  const blocked = pulls.filter((pull) => {
+    if (/dependabot|automation\/trivy|security|dependenc|vulnerabilit|advisory/i.test(
+      `${pull.user.login} ${pull.head.ref} ${pull.title}`)) return true;
+    const files = JSON.parse(api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp')).flat();
+    return files.some((file) => file.filename === 'package-lock.json' || file.filename === '.trivyignore.yaml');
+  });
+  if (blocked.length) {
+    throw new Error(`Open security or dependency PRs: ${blocked.map((pull) => `#${pull.number} ${pull.title}`).join(', ')}`);
+  }
   const runs = JSON.parse(api(`actions/workflows/trivy.yml/runs?event=workflow_dispatch&branch=dev&head_sha=${dev}&status=success`));
   const mergeTime = Date.parse(event.head_commit.timestamp);
   const verified = runs.workflow_runs.some((run) =>
@@ -82,7 +96,7 @@ if (existing) {
   }
   selection = existing;
 } else {
-  const base = published ? git('rev-parse', `${published.tag_name}^{commit}`) : event.before;
+  const base = published ? git('rev-parse', `${published.tag_name}^{commit}`) : event.before ?? git('hash-object', '-t', 'tree', '/dev/null');
   if (!dryRun && !changed(base, selection.source)) {
     console.log('Skipped: no program changes since the latest stable release');
     process.exit(0);
@@ -91,7 +105,7 @@ if (existing) {
   if (!dryRun && pending) throw new Error(`Retry pending release v${pending.version} before allocating another version`);
   if (!weekly && !dryRun) verifyDevScan(selection.source);
 
-  if (weekly && published && !git('merge-base', 'origin/main', selection.source).startsWith(selection.source)) {
+  if (weekly && published && git('merge-base', 'origin/main', selection.source) !== selection.source) {
     throw new Error('Cutoff source is no longer in main history');
   }
   if (weekly && published && git('show', '-s', '--format=%ct', base) > git('show', '-s', '--format=%ct', selection.source)) {

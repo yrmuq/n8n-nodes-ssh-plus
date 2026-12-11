@@ -11,6 +11,10 @@
 
 SSH+ is a community node for n8n. It runs commands and performs SFTP file operations using `node-ssh` and `ssh2`. Commands can consume a stored secret through standard input or an environment variable, with redaction applied to the returned output.
 
+<p align="center">
+  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
+</p>
+
 ---
 
 ## Features
