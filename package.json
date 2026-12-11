@@ -42,7 +42,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/ssh2": "^1.15.0",
-    "n8n-workflow": "^2.49.6",
+    "n8n-workflow": "^3.6.0",
     "ssh2": "^1.16.0",
     "typescript": "^5.7.2"
   }
