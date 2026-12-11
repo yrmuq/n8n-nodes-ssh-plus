@@ -1,89 +1,68 @@
-# @yrmuq/n8n-nodes-ssh-plus
+<div align="center">
+  <img src="assets/logo.webp" alt="SSH+" width="96">
 
-An **n8n** community package providing the **SSH+** (`sshPlus`) node and **SSH+ Password** (`sshPlusPassword`) credential type.
+  <h1>SSH+</h1>
 
-A versatile SSH & SFTP node for n8n:
-- **Resource: Command** (`Execute`) — executes commands on a remote SSH server without allocating a pseudo-terminal (no PTY). Works out of the box as a clean SSH node with no secret required; when **Options → Enable Password** is turned on, it securely injects a single-line secret from `SSH+ Password` via `stdin` (e.g. `7z a -p -mhe=on`, `docker login --password-stdin`, `sudo -S`) or exports it as `$SSH_SECRET` (e.g. `curl -u "$SSH_SECRET" ...`), while automatically redacting secrets from `stdout`, `stderr`, and error messages.
-- **Resource: File** — full SFTP client (`Upload`, `Download`, `List`, `Delete`, `Rename / Move`, `Create Directory`) supporting n8n Binary Data streams and UTF-8 text uploads, atomic temp-file swaps, POSIX `chmod` permissions, recursive directory listing/deletion, and automatic parent directory creation (`mkdir -p`).
+  [![npm](https://img.shields.io/npm/v/@yrmuq/n8n-nodes-ssh-plus)](https://www.npmjs.com/package/@yrmuq/n8n-nodes-ssh-plus)
+  [![CI](https://github.com/yrmuq/n8n-nodes-ssh-plus/actions/workflows/ci.yml/badge.svg)](https://github.com/yrmuq/n8n-nodes-ssh-plus/actions/workflows/ci.yml)
+</div>
 
-## Package Structure
+---
 
-- [credentials/SshStdinSecret.credentials.ts](./credentials/SshStdinSecret.credentials.ts) — **SSH+ Password** (`sshPlusPassword`) credential with a masked **Value** field.
-- [nodes/SshWithSecretStdin/SshWithSecretStdin.node.ts](./nodes/SshWithSecretStdin/SshWithSecretStdin.node.ts) — **SSH+** (`sshPlus`) node implementation.
-- [nodes/SshWithSecretStdin/sshSecretHelpers.ts](./nodes/SshWithSecretStdin/sshSecretHelpers.ts) — single-line secret validation, SHA-256 host key fingerprint parsing/verification, SSH connection config builder, timeout helpers, and secret redaction (`[REDACTED]`).
-- [nodes/SshWithSecretStdin/sftpHelpers.ts](./nodes/SshWithSecretStdin/sftpHelpers.ts) — SFTP file operations built on `ssh2` / `node-ssh`.
-- [examples/7z-setup.md](./examples/7z-setup.md) and [examples/7z-archive-workflow.example.json](./examples/7z-archive-workflow.example.json) — configuration guide and workflow template for `7z` encrypted archives.
+SSH+ is a community node for n8n. It runs commands and performs SFTP file operations using `node-ssh` and `ssh2`. Commands can consume a stored secret through standard input or an environment variable, with redaction applied to the returned output.
 
-## Node Parameters
+---
 
-- **Credential** — choose an existing `SSH Password` (`sshPassword`) or `SSH Private Key` (`sshPrivateKey`) credential.
-- **Password** *(shown only when `Resource = Command` and `Options → Enable Password` is active)* — choose an `SSH+ Password` (`sshPlusPassword`) credential.
-- **SSH Authentication** — `Password` or `Private Key`.
-- **Resource** — `Command` or `File`.
+## Features
 
-### Resource: Command (`Operation: Execute`)
+- Run non-interactive SSH commands using an existing password or private-key credential.
+- Inject an optional single-line secret through standard input or `$SSH_SECRET`.
+- Upload, download, list, rename, delete, and create directories through SFTP, with support for n8n binary streams, atomic uploads, and POSIX file modes.
+- Verify a server's host key against an optional SHA-256 fingerprint.
 
-- **Pass Secret As** *(used when `Options → Enable Password` is active)*:
-  - `Stdin` (default) — writes `Value + "\n"` directly to the command's `stdin` (`7z a -p`, `docker login --password-stdin`, `sudo -S`);
-  - `Env Variable` — exports `Value` as `$SSH_SECRET` inside the remote shell (`curl -u "$SSH_SECRET" ...`).
-- **Command** — multi-line command to execute on the remote server (supports n8n expressions).
-- **Working Directory** — optional remote working directory (defaults to `/`).
-- **Options**:
-  - `Enable Password` — enables the `SSH+ Password` credential slot and injects the secret into the command;
-  - `Include Stderr on Error` / `Include Stdout on Error` — separate opt-in toggles to append redacted (`[REDACTED]`) command output to error messages on non-zero exit codes (disabled by default);
-  - `Command Timeout (Seconds)` — maximum execution time for the command (`0` disables timeout);
-  - `Connection Timeout (Seconds)` — SSH handshake timeout (`readyTimeout`, `0` uses `ssh2` default);
-  - `Host Key Fingerprint` — optional expected `SHA-256` host key fingerprint (`SHA256:<base64>` from `ssh-keygen -l -E sha256` or 64 hex chars). Leave empty to skip verification.
+---
 
-### Resource: File (SFTP)
+<details>
+<summary><h2>Configuration</h2></summary>
 
-Operations:
-- **Upload** — upload from n8n Binary Data (`Input Binary Field`) or plain text (`File Content`). Options: `File Name`, `Overwrite`, `Create Intermediate Directories`, `Atomic Upload`, `File Mode (Permissions)`.
-- **Download** — stream a remote file into n8n Binary Data (`Put Output File in Field`). Option: `File Name`.
-- **List** — list directory entries. Options: `Recursive`, `Follow Symlinks`.
-- **Delete** — remove a file or directory. Option: `Recursive` (for non-empty directories).
-- **Rename / Move** — rename or move a file/directory (`Old Path` → `New Path`). Option: `Overwrite`.
-- **Create Directory** — create a directory on the remote server. Options: `Create Intermediate Directories`, `File Mode (Permissions)`.
-- Common SFTP options: `Operation Timeout (Seconds)`, `Connection Timeout (Seconds)`, `Host Key Fingerprint`.
+| Input | Action |
+| --- | --- |
+| `SSH Authentication` | Select an n8n `SSH Password` or `SSH Private Key` credential. |
+| `Resource` | Select `Command` or `File`. |
+| `Command` and `Working Directory` | Specify the remote command and optional working directory. Commands run without a PTY. |
+| `Enable Password` and `Pass Secret As` | Select an `SSH+ Password` credential and send it via `Stdin` or `Env Variable`. |
+| `Include Stderr on Error` / `Include Stdout on Error` | Include redacted excerpts in command errors. Both are off by default. |
+| `File` operation | Select `Upload`, `Download`, `List`, `Delete`, `Rename / Move`, or `Create Directory`. |
+| `Host Key Fingerprint` | Provide the OpenSSH `SHA256:<base64>` digest or 64 hexadecimal characters to verify the server's host key. |
+| Timeouts | Configure the SSH handshake, command, or SFTP operation timeout in seconds. |
 
-## Security Model
+See the [encrypted 7-Zip workflow example](examples/7z-setup.md) for a command that reads its secret from standard input.
 
-- When `Enable Password` is off (or in `File` / SFTP mode), `SSH+ Password` is neither displayed nor requested.
-- When `Enable Password` is enabled, the secret is read only inside `execute()` from `sshPlusPassword` and validated before connecting (must be a single non-empty line with no `\r`, `\n`, Unicode line separators, or `\0`).
-- When **Host Key Fingerprint** is set, the server's wire-format host key is verified against its SHA-256 digest using `timingSafeEqual`.
-- Commands run without a PTY. Secrets (including base64 encodings and password suffixes after `:` in `user:pass` values) as well as PEM private key blocks are replaced with `[REDACTED]` / `[REDACTED_KEY]` across `stdout`, `stderr`, and error messages.
-- Both SFTP channels and SSH sessions are always closed in `finally`.
+</details>
 
-## Installation in n8n
+---
 
-### Option 1: Install via n8n UI (Recommended)
+## Installation & Usage
 
-1. Open **Settings → Community Nodes → Install** in n8n.
-2. Enter the package name:
-   ```text
-   @yrmuq/n8n-nodes-ssh-plus
-   ```
-3. Acknowledge the risk notice and click **Install**.
+### Release Scheme
 
-### Option 2: Build or Extract the Self-Contained Bundle
+Feature releases use `X.Y.0`. Automated dependency and security releases use `X.Y.Z` with `Z > 0` and run weekly when qualifying changes are available. See the [latest stable release](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases/latest) or [release history](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases).
 
-```bash
-npm install
-npm run build
-npm pack
-```
+### Install from npm
 
-Or extract the pre-bundled self-contained tarball from `app/` directly into your mounted n8n `nodes/node_modules` directory (no `npm` required on the host):
+In n8n, open **Settings → Community Nodes → Install**, enter `@yrmuq/n8n-nodes-ssh-plus`, and select **Install**. Use **Community Nodes** to update an existing npm installation.
 
-```bash
-mkdir -p /path/to/n8n-data/nodes/node_modules
-tar -xzf app/n8n-nodes-ssh-plus.tar.gz -C /path/to/n8n-data/nodes/node_modules
-```
+### Install the portable archive
 
-Then restart your n8n container.
+Download `n8n-nodes-ssh-plus.tar.gz` from the [latest stable release](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases/latest). Verify the archive against the checksums attached to the release, then extract it into your n8n `nodes/node_modules` directory and restart n8n. Repeat with the newer stable archive to update a manual installation.
 
-## Running Tests
+---
 
-```bash
-npm test
-```
+## License & Attribution
+
+This package is distributed under the [MIT License](LICENSE).
+
+| Component | Upstream | License | Integration Details |
+| --- | --- | --- | --- |
+| `node-ssh` | [steelbrain/node-ssh](https://github.com/steelbrain/node-ssh) | `MIT` | SSH client and command execution, included in the portable archive. |
+| `ssh2` | [mscdex/ssh2](https://github.com/mscdex/ssh2) | `MIT` | SSH transport and SFTP, included in pure JavaScript in the portable archive. |

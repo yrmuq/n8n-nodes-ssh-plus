@@ -6,7 +6,7 @@ mkdir -p "$output"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 name=$(node -p 'require("./package.json").name')
-filename=$(npm pack --ignore-scripts --pack-destination "$output" --json | jq -er '.[0].filename')
+filename=$(npm pack --ignore-scripts --pack-destination "$output" --json | jq -er '.[] | .filename')
 
 scripts=$(dirname "$(realpath "$0")")
 bash "$scripts/build-bundle.sh" "$output"
