@@ -84,12 +84,10 @@ if (existsSync('.trivyignore.yaml') && !pulls.some((pull) => pull.head.ref === '
   const updated = execFileSync('ruby', [
     '-rdate', '-ryaml', '-rjson', '-e',
     'data=YAML.safe_load_file(".trivyignore.yaml", permitted_classes: [Date]); ids=JSON.parse(STDIN.read); ' +
-    'data.each_value { |entries| entries.reject! { |e| !ids.include?(e.fetch("id")) || (e["expired_at"] && Date.iso8601(e["expired_at"].to_s) < Date.today) } }; ' +
-    'puts YAML.dump(data)',
+    'removed=data.values.sum { |entries| before=entries.size; entries.reject! { |e| !ids.include?(e.fetch("id")) || (e["expired_at"] && Date.iso8601(e["expired_at"].to_s) <= Date.today) }; before-entries.size }; ' +
+    'puts YAML.dump(data) if removed.positive?',
   ], { input: JSON.stringify(active), encoding: 'utf8' });
-  const originalCount = (readFileSync('.trivyignore.yaml', 'utf8').match(/^\s*-\s+id:/gm) ?? []).length;
-  const nextCount = (updated.match(/^\s*-\s+id:/gm) ?? []).length;
-  if (nextCount < originalCount) {
+  if (updated) {
     writeFileSync('.trivyignore.yaml', updated);
     openUpdate({
       branch: 'automation/trivy-waivers',
