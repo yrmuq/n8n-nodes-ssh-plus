@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-  workflow_dispatch:
 
 concurrency:
   group: release-main
@@ -13,10 +12,7 @@ concurrency:
 jobs:
   release:
     name: Build, Publish to npm (OIDC), and Create GitHub Release
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.event.head_commit.message, 'Merge branch') ||
-      startsWith(github.event.head_commit.message, 'Merge pull request')
+    if: github.event.head_commit.message == 'Merge branch ''dev'''
     runs-on: ubuntu-latest
     permissions:
       contents: write
