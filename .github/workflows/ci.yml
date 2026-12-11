@@ -1,122 +1,83 @@
 name: CI
+run-name: CI for ${{ github.sha }}
 
 on:
   push:
-    branches:
-      - main
-      - dev
-      - deps
+    branches: [main, dev]
   pull_request:
-    branches:
-      - main
-      - dev
-      - deps
+    branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      base:
+        description: Previous branch tip, used by branch synchronization
+        type: string
+      refresh_draft:
+        description: Refresh the draft after stable publication
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 
 jobs:
   check:
-    name: Typecheck and Test
-    runs-on: ubuntu-latest
+    name: Validate changes
+    runs-on: ubuntu-26.04
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install p7zip-full for 7z integration tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends p7zip-full
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Build and run tests
-        run: npm test
-
-  dev-draft:
-    name: Update Dev Draft Release
-    needs: check
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/dev'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: dev-draft-release
-      cancel-in-progress: false
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Install dependencies and build
-        run: |
-          npm ci
-          npm run build
-
-      - name: Build self-contained bundle
-        run: bash .github/scripts/build-bundle.sh /tmp/bundle
-
-      - name: Create or update tagless dev draft release
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine checks
+        id: changes
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base }}
+          FORCE_BUILD: ${{ inputs.refresh_draft || github.event_name == 'workflow_dispatch' && inputs.base == '' || github.event_name == 'pull_request' && github.actor == 'dependabot[bot]' }}
         run: |
           set -euo pipefail
-          VERSION=$(node -p 'require("./package.json").version')
-          REPO="${{ github.repository }}"
-          SHA="${{ github.sha }}"
-          BODY="Automated dev draft build for commit \`${SHA}\` (current manifest version \`${VERSION}\`)."
-
-          EXISTING_ID=$(gh api "repos/${REPO}/releases" --jq '[.[] | select(.draft == true)][0].id // empty')
-          PAYLOAD=$(node -e '
-            console.log(JSON.stringify({
-              tag_name: "dev-draft",
-              target_commitish: process.argv[1],
-              name: `Dev Draft (v${process.argv[2]})`,
-              body: process.argv[3],
-              draft: true,
-              prerelease: true,
-            }));
-          ' "$SHA" "$VERSION" "$BODY")
-
-          if [ -n "$EXISTING_ID" ]; then
-            RELEASE_JSON=$(printf '%s' "$PAYLOAD" | gh api -X PATCH "repos/${REPO}/releases/${EXISTING_ID}" --input -)
+          if [[ $FORCE_BUILD == true ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
           else
-            RELEASE_JSON=$(printf '%s' "$PAYLOAD" | gh api -X POST "repos/${REPO}/releases" --input -)
+            [[ $BASE =~ ^[0-9a-f]{40}$ ]]
+            change=$(bash .github/scripts/program-changes.sh "$BASE" "$GITHUB_SHA")
+            printf 'build=%s\n' "${change#program=}" >> "$GITHUB_OUTPUT"
           fi
+      - name: Validate workflow, JSON, shell and JavaScript syntax
+        run: |
+          ruby -ryaml -e 'ARGV.each { |file| YAML.parse_file(file) }' .github/workflows/*.yml .github/dependabot.yml
+          jq -e . package.json package-lock.json >/dev/null
+          for script in .github/scripts/*.sh; do bash -n "$script" || exit; done
+          for script in .github/scripts/*.mjs; do node --check "$script" || exit; done
 
-          RELEASE_ID=$(printf '%s' "$RELEASE_JSON" | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).id')
-          UPLOAD_URL=$(printf '%s' "$RELEASE_JSON" | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).upload_url.replace(/\{\?.*$/, "")')
-
-          ASSET_IDS=$(gh api "repos/${REPO}/releases/${RELEASE_ID}/assets" --jq '.[].id')
-          for AID in $ASSET_IDS; do
-            gh api -X DELETE "repos/${REPO}/releases/assets/${AID}" >/dev/null
-          done
-
-          curl -fsS -X POST \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: application/gzip" \
-            --data-binary "@/tmp/bundle/n8n-nodes-ssh-plus.tar.gz" \
-            "${UPLOAD_URL}?name=n8n-nodes-ssh-plus.tar.gz" >/dev/null
-
-          curl -fsS -X POST \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: text/plain" \
-            --data-binary "@/tmp/bundle/n8n-nodes-ssh-plus.tar.gz.sha256" \
-            "${UPLOAD_URL}?name=n8n-nodes-ssh-plus.tar.gz.sha256" >/dev/null
+  test:
+    name: Typecheck and package smoke tests
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip
+      - run: command -v 7z || command -v 7zz
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: bash .github/scripts/package.sh "${{ runner.temp }}/packages"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/dev' && github.event_name != 'pull_request'
+        with:
+          name: dev-bundle
+          path: ${{ runner.temp }}/packages/*.tar.gz
+          if-no-files-found: error
