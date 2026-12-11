@@ -1,0 +1,51 @@
+name: Sync main into dev
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      refresh_draft:
+        description: Rebuild dev after publishing a stable release
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: main-to-dev
+  queue: max
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Integrate main and dispatch checks for the resulting dev commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFRESH: ${{ inputs.refresh_draft || false }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch origin main dev
+          git switch --detach origin/dev
+          previous=$(git rev-parse HEAD)
+          if ! git merge --no-ff origin/main -m 'Merge main into dev'; then
+            git merge --abort
+            echo '::error::main could not be integrated into dev without conflicts'
+            exit 1
+          fi
+          if [[ $(git rev-parse HEAD) != "$previous" ]]; then
+            git push origin HEAD:refs/heads/dev
+          elif [[ $REFRESH != true ]]; then
+            exit 0
+          fi
+          gh workflow run ci.yml --ref dev -f "base=$previous" -f "refresh_draft=$REFRESH"

@@ -1,0 +1,125 @@
+name: Trivy scheduled
+
+on:
+  schedule:
+    - cron: '0 9 * * 5'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Open dependency and waiver PRs after the scan
+        type: boolean
+        default: false
+
+env:
+  TRIVY_INCLUDE_DEV_DEPS: "true"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trivy-scheduled
+  queue: max
+
+jobs:
+  scan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan all severities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: /dev/null
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          list-all-pkgs: 'true'
+          format: json
+          output: trivy.json
+          cache: 'false'
+      - name: Report all findings
+        run: |
+          jq -e 'any(.Results[]?; .Target | endswith("package-lock.json"))' trivy.json
+          printf 'Scanned commit %s.\n\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.Results[]? | .Target as $target | (.Vulnerabilities[]?, .Misconfigurations[]?, .Secrets[]?) | [.Severity, (.VulnerabilityID // .ID // .RuleID), $target, (.PkgName // ""), (.InstalledVersion // ""), (.FixedVersion // "unfixed")] | @tsv' trivy.json >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$GITHUB_SHA" > scan-sha
+      - name: Produce unwaived SARIF
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: /dev/null
+          TRIVY_SKIP_DB_UPDATE: 'true'
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          format: sarif
+          output: trivy.sarif
+          skip-setup-trivy: 'true'
+          cache: 'false'
+      - name: Capture the native waiver result
+        if: hashFiles('.trivyignore.yaml') != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: json
+          output: triage.json
+          trivyignores: .trivyignore.yaml
+          skip-setup-trivy: 'true'
+          cache: 'false'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy
+          path: |
+            trivy.json
+            trivy.sarif
+            triage.json
+            scan-sha
+          if-no-files-found: error
+
+  triage:
+    needs: scan
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.apply)
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trivy
+          path: ${{ runner.temp }}/trivy
+      - name: Verify the scan and open fixes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/trivy-triage.mjs "${{ runner.temp }}/trivy"
+
+  sarif:
+    needs: scan
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trivy
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
