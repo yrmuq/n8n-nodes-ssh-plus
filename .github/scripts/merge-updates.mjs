@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { api, gh, openPulls, repo } from './github-pr.mjs';
+import { api, apiList, gh, openPulls, repo } from './github-pr.mjs';
 
 const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
 const trigger = event.workflow_run;
@@ -60,7 +60,7 @@ for (const pull of openPulls().filter((entry) => entry.head.sha === sha && !entr
   const dependabot = pull.user.login === 'dependabot[bot]';
   const ours = pull.user.login === 'github-actions[bot]' && pull.head.repo.full_name === repo;
   if (!dependabot && !ours) continue;
-  const files = api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp').flat();
+  const files = apiList(`pulls/${pull.number}/files?per_page=100`);
   if (!files.length) continue;
   if (dependabot && !approvedDependabotDiff(pull, files)) continue;
   if (dependabot && !runs("trivy.yml").some((run) => run.event === "pull_request")) continue;

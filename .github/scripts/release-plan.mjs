@@ -1,11 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 
-const repo = process.env.GITHUB_REPOSITORY;
+import { api, apiList, git } from './github-pr.mjs';
 const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
-const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' }).trim();
-const api = (path, ...args) => gh('api', `repos/${repo}/${path}`, ...args);
 const output = (values) => {
   for (const [key, value] of Object.entries(values)) {
     appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
@@ -17,8 +14,7 @@ const changed = (base, head) => execFileSync('bash', [
 ], { encoding: 'utf8' }).trim() === 'program=true';
 
 function latestRelease() {
-  const versions = JSON.parse(api('releases?per_page=100', '--paginate', '--slurp'))
-    .flat()
+  const versions = apiList('releases?per_page=100')
     .filter((release) => !release.draft && !release.prerelease && /^v\d+\.\d+\.\d+$/.test(release.tag_name));
   return versions.sort((left, right) => compare(right.tag_name.slice(1), left.tag_name.slice(1)))[0];
 }
@@ -30,14 +26,14 @@ function compare(left, right) {
 }
 
 function weeklySelection() {
-  const run = JSON.parse(api(`actions/runs/${process.env.GITHUB_RUN_ID}`));
+  const run = api(`actions/runs/${process.env.GITHUB_RUN_ID}`);
   const created = new Date(run.created_at);
   const cutoff = new Date(created);
   cutoff.setUTCHours(17, 0, 0, 0);
   cutoff.setUTCDate(cutoff.getUTCDate() - ((cutoff.getUTCDay() + 2) % 7));
   if (cutoff > created) cutoff.setUTCDate(cutoff.getUTCDate() - 7);
   const week = cutoff.toISOString();
-  const activity = JSON.parse(api('activity?ref=refs/heads/main&direction=desc&per_page=100', '--paginate', '--slurp')).flat();
+  const activity = apiList('activity?ref=refs/heads/main&direction=desc&per_page=100');
   const entry = activity.find((item) => item.timestamp <= week && item.after !== '0'.repeat(40));
   if (!entry || !/^[a-f0-9]{40}$/.test(entry.after)) throw new Error(`Cannot establish main at ${week}`);
   return { key: `weekly:${week}`, source: entry.after };
@@ -49,17 +45,17 @@ function verifyDevScan(source) {
   if (previous !== event.before || changed(git('merge-base', previous, dev), previous)) {
     throw new Error('Merge first parent must be the previous main tip, with its program changes integrated into dev');
   }
-  const pulls = JSON.parse(api('pulls?state=open&per_page=100', '--paginate', '--slurp')).flat();
+  const pulls = apiList('pulls?state=open&per_page=100');
   const blocked = pulls.filter((pull) => {
     if (/dependabot|automation\/trivy|security|dependenc|vulnerabilit|advisory/i.test(
       `${pull.user.login} ${pull.head.ref} ${pull.title}`)) return true;
-    const files = JSON.parse(api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp')).flat();
+    const files = apiList(`pulls/${pull.number}/files?per_page=100`);
     return files.some((file) => file.filename === 'package-lock.json' || file.filename === '.trivyignore.yaml');
   });
   if (blocked.length) {
     throw new Error(`Open security or dependency PRs: ${blocked.map((pull) => `#${pull.number} ${pull.title}`).join(', ')}`);
   }
-  const runs = JSON.parse(api(`actions/workflows/trivy.yml/runs?event=workflow_dispatch&branch=dev&head_sha=${dev}&status=success`));
+  const runs = api(`actions/workflows/trivy.yml/runs?event=workflow_dispatch&branch=dev&head_sha=${dev}&status=success`);
   const mergeTime = Date.parse(event.head_commit.timestamp);
   const verified = runs.workflow_runs.some((run) =>
     run.display_title === `Trivy pre-merge ${dev}` &&

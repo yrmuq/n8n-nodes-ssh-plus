@@ -4,7 +4,11 @@ export const repo = process.env.GITHUB_REPOSITORY;
 export const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' }).trim();
 export const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 export const api = (path, ...args) => JSON.parse(gh('api', `repos/${repo}/${path}`, ...args));
-export const openPulls = () => api('pulls?state=open&base=main&per_page=100', '--paginate', '--slurp').flat();
+export function apiList(path) {
+  const entries = gh('api', `repos/${repo}/${path}`, '--paginate', '--jq', '.[]');
+  return entries ? entries.split('\n').map((entry) => JSON.parse(entry)) : [];
+}
+export const openPulls = () => apiList('pulls?state=open&base=main&per_page=100');
 
 export function openUpdate({ branch, title, body, paths, scan = false }) {
   const sha = git('rev-parse', 'HEAD');
