@@ -89,9 +89,13 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: 'true'
           trivyignores: ${{ steps.waiver.outputs.path }}
-          exit-code: '1'
+          format: json
+          output: trivy-gate.json
           skip-setup-trivy: 'true'
           cache: 'false'
+      - name: Require published fixes and report applied waivers
+        if: inputs.pre_merge
+        run: node .github/scripts/trivy-gate.mjs
 
   sarif:
     needs: scan
