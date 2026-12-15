@@ -1,3 +1,4 @@
+import { NodeFailure } from './errors';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import * as path from 'node:path';
@@ -153,7 +154,7 @@ function getTemporarySftpPath(remoteFile: string): string {
  */
 export function normalizeRemotePath(rawPath: unknown, fieldLabel = 'Remote Path'): string {
 	if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
-		throw new Error(`${fieldLabel} must not be empty.`);
+		throw new NodeFailure('SSH-020', `${fieldLabel} must not be empty.`);
 	}
 	const unixified = rawPath.trim().replace(/\\/g, '/');
 	const hadTrailingSlash = unixified.length > 1 && unixified.endsWith('/');
@@ -173,19 +174,19 @@ export function parseOptionalOctalMode(rawMode: unknown): number | undefined {
 	}
 	if (typeof rawMode === 'number') {
 		if (!Number.isInteger(rawMode) || rawMode < 0 || rawMode > 0o7777) {
-			throw new Error('File Mode must be a valid octal permission such as 0644 or 0755.');
+			throw new NodeFailure('SSH-021', 'File Mode must be a valid octal permission such as 0644 or 0755.');
 		}
 		return rawMode;
 	}
 	if (typeof rawMode !== 'string') {
-		throw new Error('File Mode must be a valid octal permission such as 0644 or 0755.');
+		throw new NodeFailure('SSH-021', 'File Mode must be a valid octal permission such as 0644 or 0755.');
 	}
 	const trimmed = rawMode.trim();
 	if (trimmed.length === 0) {
 		return undefined;
 	}
 	if (!/^[0-7]{3,4}$/.test(trimmed)) {
-		throw new Error('File Mode must be a 3- or 4-digit octal permission (e.g. 0644 or 0755).');
+		throw new NodeFailure('SSH-021', 'File Mode must be a 3- or 4-digit octal permission (e.g. 0644 or 0755).');
 	}
 	return Number.parseInt(trimmed, 8);
 }
@@ -201,7 +202,8 @@ export function resolveUploadTargetPath(remotePath: string, fileName?: string): 
 	}
 	const cleanName = typeof fileName === 'string' ? path.posix.basename(fileName.trim()) : '';
 	if (!cleanName || cleanName === '.' || cleanName === '..') {
-		throw new Error(
+		throw new NodeFailure(
+			'SSH-022',
 			'Remote Path ends with "/" but no file name is available. Specify the full Remote Path or set File Name in Options.',
 		);
 	}
@@ -249,7 +251,7 @@ export async function sftpCreateDirectory(
 	const existing = await sftpStatOptional(sftp, cleanPath, true);
 	if (existing) {
 		if (!isDirectoryFromStats(existing)) {
-			throw new Error(`Remote path "${cleanPath}" already exists and is not a directory.`);
+			throw new NodeFailure('SSH-023', `Remote path "${cleanPath}" already exists and is not a directory.`);
 		}
 		if (mode !== undefined) {
 			await sftpVoidCall((cb) => sftp.chmod(cleanPath, mode, cb));
@@ -266,7 +268,7 @@ export async function sftpCreateDirectory(
 		const stat = await sftpStatOptional(sftp, current, true);
 		if (stat) {
 			if (!isDirectoryFromStats(stat)) {
-				throw new Error(`Remote path "${current}" already exists and is not a directory.`);
+				throw new NodeFailure('SSH-023', `Remote path "${current}" already exists and is not a directory.`);
 			}
 			continue;
 		}
@@ -324,12 +326,13 @@ export async function sftpUploadContent(
 
 	if (existing) {
 		if (isDirectoryFromStats(existing)) {
-			throw new Error(
+			throw new NodeFailure(
+				'SSH-024',
 				`Remote path "${cleanPath}" is a directory; provide a full file path or File Name.`,
 			);
 		}
 		if (!options.overwrite) {
-			throw new Error(`Remote file "${cleanPath}" already exists and Overwrite is disabled.`);
+			throw new NodeFailure('SSH-025', `Remote file "${cleanPath}" already exists and Overwrite is disabled.`);
 		}
 	}
 
@@ -446,7 +449,7 @@ export async function sftpDeletePath(
 	const cleanPath = normalizeRemotePath(remotePath, 'Remote Path');
 	const targetStat = await sftpStatOptional(sftp, cleanPath, false);
 	if (!targetStat) {
-		throw new Error(`Remote path "${cleanPath}" does not exist.`);
+		throw new NodeFailure('SSH-026', `Remote path "${cleanPath}" does not exist.`);
 	}
 
 	if (!isDirectoryFromStats(targetStat)) {
@@ -456,7 +459,7 @@ export async function sftpDeletePath(
 
 	const normalizedDir = cleanPath.replace(/\/+$/, '') || '/';
 	if (normalizedDir === '/') {
-		throw new Error('Refusing to delete remote root directory "/".');
+		throw new NodeFailure('SSH-027', 'Refusing to delete remote root directory "/".');
 	}
 
 	if (!recursive) {
@@ -499,7 +502,7 @@ export async function sftpRenamePath(
 	if (!overwrite) {
 		const existingDest = await sftpStatOptional(sftp, cleanNew, false);
 		if (existingDest) {
-			throw new Error(`Destination path "${cleanNew}" already exists and Overwrite is disabled.`);
+			throw new NodeFailure('SSH-028', `Destination path "${cleanNew}" already exists and Overwrite is disabled.`);
 		}
 		await sftpVoidCall((cb) => sftp.rename(cleanOld, cleanNew, cb));
 	} else {

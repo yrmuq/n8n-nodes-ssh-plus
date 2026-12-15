@@ -1,0 +1,12 @@
+profile: library
+name: n8n-nodes-ssh-plus
+id: yrmuq.n8n-nodes-ssh-plus
+ecosystem: npm
+architectures: [x86_64]
+formats: [bundle]
+versions: [VERSION, package.json, package-lock.json]
+inputs: [package.json, package-lock.json, tsconfig.json, tsconfig.test.json]
+assets: [n8n-nodes-ssh-plus.tar.gz]
+commands:
+  check: npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm test
+  bundle: bash .github/scripts/package.sh
