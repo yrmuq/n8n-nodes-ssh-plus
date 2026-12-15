@@ -1,10 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
+import { Writable } from 'node:stream';
+import type { FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2';
 import {
 	normalizeRemotePath,
 	parseOptionalOctalMode,
 	resolveUploadTargetPath,
+	sftpCreateDirectory,
+	sftpListEntries,
+	sftpUploadContent,
 } from '../nodes/SshWithSecretStdin/sftpHelpers';
 import {
 	buildRemoteCommand,
@@ -225,6 +230,18 @@ describe('expandSecretsForRedaction, redactSecrets, and buildRemoteCommand', () 
 			Buffer.from('admin:strongpassword').toString('base64');
 		const out = redactSecrets(input, secrets);
 		assert.equal(out, 'URL=/dav.php/calendars/admin/123 creds=[REDACTED] pw=[REDACTED] auth=Basic [REDACTED]');
+
+		const sshSecretVariants = expandSecretsForRedaction('', {
+			password: 'ssh Login!Pw*',
+			passphrase: 'key:Pass(Word)',
+		});
+		const b64Ssh = Buffer.from('ssh Login!Pw*').toString('base64');
+		const formSsh = new URLSearchParams({ p: 'ssh Login!Pw*' }).toString();
+		const b64Passphrase = Buffer.from('Pass(Word)').toString('base64');
+		assert.equal(
+			redactSecrets(`b64=${b64Ssh} ${formSsh} pp=${b64Passphrase}`, sshSecretVariants),
+			'b64=[REDACTED] p=[REDACTED] pp=[REDACTED]',
+		);
 	});
 
 	it('builds stdin and env remote commands cleanly', () => {
@@ -278,5 +295,127 @@ describe('timeout and SFTP path/mode helpers', () => {
 		assert.equal(parseOptionalOctalMode('0644'), 0o644);
 		assert.equal(parseOptionalOctalMode('755'), 0o755);
 		assert.throws(() => parseOptionalOctalMode('999'));
+	});
+
+	it('prevents unhandled rejection on SFTP upload write errors, detects symlink loops, and applies mkdir mode only on target dir', async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			const failingSftp = {
+				lstat: (_path: string, cb: (err?: Error | null, stats?: Stats) => void) =>
+					cb(Object.assign(new Error('ENOENT'), { code: 2 })),
+				mkdir: (_path: string, cb: (err?: Error | null) => void) => cb(null),
+				createWriteStream: () => {
+					const ws = new Writable({
+						write(_chunk, _enc, cb) {
+							cb(new Error('disk full'));
+						},
+					});
+					return ws;
+				},
+			} as unknown as SFTPWrapper;
+
+			await assert.rejects(
+				() =>
+					sftpUploadContent(failingSftp, Buffer.from('payload'), '/uploads/test.bin', {
+						overwrite: true,
+						createDirectories: false,
+						atomic: false,
+					}),
+				/disk full/,
+			);
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(unhandled.length, 0);
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+
+		// Symlink cycle detection in sftpListEntries
+		const mkStats = (mode: number): Stats =>
+			({
+				mode,
+				size: 0,
+				uid: 0,
+				gid: 0,
+				atime: 0,
+				mtime: 0,
+				isDirectory: () => (mode & 0o170000) === 0o040000,
+				isFile: () => (mode & 0o170000) === 0o100000,
+				isSymbolicLink: () => (mode & 0o170000) === 0o120000,
+			}) as unknown as Stats;
+
+		const loopSftp = {
+			realpath: (p: string, cb: (err: Error | undefined, resolved: string) => void) =>
+				cb(undefined, p === '/root/loop' ? '/root' : p),
+			readdir: (dir: string, cb: (err: Error | undefined, list: FileEntryWithStats[]) => void) => {
+				if (dir === '/root') {
+					cb(undefined, [
+						{
+							filename: 'loop',
+							longname: 'lrwxrwxrwx 1 u g 4 loop -> /root',
+							attrs: mkStats(0o120777) as unknown as FileEntryWithStats['attrs'],
+						},
+						{
+							filename: 'file.txt',
+							longname: '-rw-r--r-- 1 u g 0 file.txt',
+							attrs: mkStats(0o100644) as unknown as FileEntryWithStats['attrs'],
+						},
+					]);
+					return;
+				}
+				cb(new Error(`Unexpected readdir ${dir}`), []);
+			},
+			stat: (_p: string, cb: (err: Error | undefined, stats: Stats) => void) =>
+				cb(undefined, mkStats(0o040755)),
+		} as unknown as SFTPWrapper;
+
+		const entries = await sftpListEntries(loopSftp, '/root', {
+			recursive: true,
+			followSymlinks: true,
+		});
+		assert.deepEqual(
+			entries.map((e) => e.path),
+			['/root/file.txt', '/root/loop'],
+		);
+
+		// sftpCreateDirectory applies mode only to target dir via chmod, not intermediate parents
+		const mkdirCalls: Array<{ path: string; hasMode: boolean }> = [];
+		const chmodCalls: Array<{ path: string; mode: number }> = [];
+		const existing = new Set<string>(['/']);
+		const dirSftp = {
+			stat: (p: string, cb: (err: Error | undefined, stats: Stats) => void) => {
+				if (existing.has(p)) {
+					cb(undefined, mkStats(0o040755));
+				} else {
+					cb(Object.assign(new Error('ENOENT'), { code: 2 }), undefined as unknown as Stats);
+				}
+			},
+			mkdir: (
+				p: string,
+				attrsOrCb: { mode?: number } | ((err?: Error | null) => void),
+				maybeCb?: (err?: Error | null) => void,
+			) => {
+				const hasAttrs = typeof attrsOrCb === 'object';
+				const cb = hasAttrs ? maybeCb! : attrsOrCb;
+				mkdirCalls.push({ path: p, hasMode: hasAttrs && attrsOrCb.mode !== undefined });
+				existing.add(p);
+				cb(null);
+			},
+			chmod: (p: string, mode: number, cb: (err?: Error | null) => void) => {
+				chmodCalls.push({ path: p, mode });
+				cb(null);
+			},
+		} as unknown as SFTPWrapper;
+
+		await sftpCreateDirectory(dirSftp, '/parent/child/target', true, 0o750);
+		assert.deepEqual(mkdirCalls, [
+			{ path: '/parent', hasMode: false },
+			{ path: '/parent/child', hasMode: false },
+			{ path: '/parent/child/target', hasMode: true },
+		]);
+		assert.deepEqual(chmodCalls, [{ path: '/parent/child/target', mode: 0o750 }]);
 	});
 });

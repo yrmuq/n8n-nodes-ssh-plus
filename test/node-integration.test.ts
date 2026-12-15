@@ -1481,4 +1481,104 @@ printf 'debug %s' "${secret.split(':')[1]}" >&2`,
 		await new Promise((r) => setTimeout(r, 40));
 		assert.equal(sshServer.activeConnections, 0);
 	});
+
+	it('uses safe schema defaults, reuses SSH/SFTP connections across items, and leaves no active connections', async () => {
+		const node = new SshWithSecretStdin();
+		const cwdProp = node.description.properties.find((p) => p.name === 'cwd');
+		assert.equal(cwdProp?.default, '');
+		const optionsProp = node.description.properties.find((p) => p.name === 'options');
+		const recursiveOpt = (optionsProp?.options as Array<{ name: string; default?: unknown }>).find(
+			(o) => o.name === 'recursive',
+		);
+		assert.equal(recursiveOpt?.default, false);
+
+		const creds = {
+			sshPassword: {
+				host: '127.0.0.1',
+				port: sshServer.port,
+				username: 'backupuser',
+				password: 'SshLoginPass#99',
+			},
+		};
+
+		const beforeCmdConns = sshServer.totalConnections;
+		const cmdOut = await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					authentication: 'password',
+					resource: 'command',
+					operation: 'execute',
+					command: 'echo item-run',
+					options: {},
+				},
+				credentials: creds,
+				inputItems: [{ json: { idx: 1 } }, { json: { idx: 2 } }, { json: { idx: 3 } }],
+			}),
+		);
+		assert.equal(cmdOut[0].length, 3);
+		assert.equal(sshServer.totalConnections - beforeCmdConns, 1);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(sshServer.activeConnections, 0);
+
+		const beforeSftpConns = sshServer.totalConnections;
+		const uploadOut = await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					authentication: 'password',
+					resource: 'file',
+					operation: 'upload',
+					binaryData: false,
+					fileContent: 'reused-sftp-content',
+					path: '/reused/item.txt',
+					options: { overwrite: true, createDirectories: true },
+				},
+				credentials: creds,
+				inputItems: [{ json: { idx: 1 } }, { json: { idx: 2 } }],
+			}),
+		);
+		assert.equal(uploadOut[0].length, 2);
+		assert.equal(sshServer.totalConnections - beforeSftpConns, 1);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(sshServer.activeConnections, 0);
+
+		// Non-recursive delete (default options: {}) refuses to delete non-empty directory
+		await assert.rejects(
+			() =>
+				node.execute.call(
+					createMockExecuteContext({
+						parameters: {
+							authentication: 'password',
+							resource: 'file',
+							operation: 'delete',
+							path: '/reused',
+							options: {},
+						},
+						credentials: creds,
+					}),
+				),
+			(err: unknown) => {
+				assert.ok(err instanceof NodeOperationError);
+				assert.match(err.message, /\[SSH-039\]/);
+				return true;
+			},
+		);
+		assert.equal(fs.existsSync(path.join(sftpRoot, 'reused/item.txt')), true);
+
+		// Cleanup with explicit recursive: true
+		await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					authentication: 'password',
+					resource: 'file',
+					operation: 'delete',
+					path: '/reused',
+					options: { recursive: true },
+				},
+				credentials: creds,
+			}),
+		);
+		assert.equal(fs.existsSync(path.join(sftpRoot, 'reused')), false);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(sshServer.activeConnections, 0);
+	});
 });
