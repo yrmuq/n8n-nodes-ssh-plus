@@ -1,0 +1,26 @@
+name: Distribution recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      reservation:
+        description: Unpublished draft ID to cancel
+        type: string
+        required: true
+      commit:
+        description: Reserved commit SHA
+        type: string
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  recovery:
+    if: github.ref == 'refs/heads/main'
+    uses: yrmuq/.github/.github/workflows/recover.yml@main
+    with:
+      action: cancel
+      reservation: ${{ inputs.reservation }}
+      commit: ${{ inputs.commit }}
