@@ -4,7 +4,7 @@
   <h1>SSH+</h1>
 
   [![npm](https://img.shields.io/npm/v/@yrmuq/n8n-nodes-ssh-plus)](https://www.npmjs.com/package/@yrmuq/n8n-nodes-ssh-plus)
-  [![CI](https://github.com/yrmuq/n8n-nodes-ssh-plus/actions/workflows/ci.yml/badge.svg)](https://github.com/yrmuq/n8n-nodes-ssh-plus/actions/workflows/ci.yml)
+  [![CI](https://github.com/yrmuq/n8n-nodes-ssh-plus/actions/workflows/check.yml/badge.svg)](https://github.com/yrmuq/n8n-nodes-ssh-plus/actions/workflows/check.yml)
 </div>
 
 ---
@@ -50,7 +50,7 @@ See the [encrypted 7-Zip workflow example](examples/7z-setup.md) for a command t
 
 ### Release Scheme
 
-Feature releases use `X.Y.0`. Automated dependency and security releases use `X.Y.Z` with `Z > 0` and run weekly when qualifying changes are available. See the [latest stable release](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases/latest) or [release history](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases).
+Manual releases use `major`, `minor`, or fixes-only `patch` bumps after security checks. Automated dependency and security patches run weekly when qualifying changes are available on `main`. See the [latest stable release](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases/latest) or [release history](https://github.com/yrmuq/n8n-nodes-ssh-plus/releases).
 
 ### Install from npm
 
