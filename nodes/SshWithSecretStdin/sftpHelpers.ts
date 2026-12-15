@@ -245,6 +245,9 @@ export async function sftpCreateDirectory(
 
 	if (!createDirectories) {
 		await sftpVoidCall((cb) => (attrs ? sftp.mkdir(cleanPath, attrs, cb) : sftp.mkdir(cleanPath, cb)));
+		if (mode !== undefined) {
+			await sftpVoidCall((cb) => sftp.chmod(cleanPath, mode, cb));
+		}
 		return { created: true, path: cleanPath };
 	}
 
@@ -272,8 +275,9 @@ export async function sftpCreateDirectory(
 			}
 			continue;
 		}
+		const targetAttrs = current === cleanPath ? attrs : undefined;
 		try {
-			await sftpVoidCall((cb) => (attrs ? sftp.mkdir(current, attrs, cb) : sftp.mkdir(current, cb)));
+			await sftpVoidCall((cb) => (targetAttrs ? sftp.mkdir(current, targetAttrs, cb) : sftp.mkdir(current, cb)));
 		} catch (error) {
 			// Handle concurrent mkdir creation by re-checking whether it became a directory
 			const raced = await sftpStatOptional(sftp, current, true);
@@ -281,6 +285,10 @@ export async function sftpCreateDirectory(
 				throw error;
 			}
 		}
+	}
+
+	if (mode !== undefined) {
+		await sftpVoidCall((cb) => sftp.chmod(cleanPath, mode, cb));
 	}
 
 	return { created: true, path: cleanPath };
@@ -356,6 +364,8 @@ export async function sftpUploadContent(
 		options.mode !== undefined ? { mode: options.mode } : undefined,
 	);
 	const closePromise = once(writeStream, 'close');
+	// Prevent unhandled rejection if pipeline fails before awaiting closePromise
+	closePromise.catch(() => {});
 
 	try {
 		await pipeline(readable, writeStream);
@@ -396,8 +406,24 @@ export async function sftpListEntries(
 ): Promise<SftpListEntry[]> {
 	const rootDir = normalizeRemotePath(remotePath, 'Remote Path').replace(/\/+$/, '') || '/';
 	const results: SftpListEntry[] = [];
+	const visitedDirs = new Set<string>();
+
+	const resolveCanonicalDir = async (dirPath: string): Promise<string> => {
+		try {
+			return await sftpCall<string>((cb) => sftp.realpath(dirPath, cb));
+		} catch {
+			return dirPath;
+		}
+	};
 
 	const walk = async (dirPath: string): Promise<void> => {
+		if (options.recursive && options.followSymlinks) {
+			const canonical = await resolveCanonicalDir(dirPath);
+			if (visitedDirs.has(canonical)) {
+				return;
+			}
+			visitedDirs.add(canonical);
+		}
 		const rawEntries = await sftpCall<FileEntryWithStats[]>((cb) => sftp.readdir(dirPath, cb));
 		const sorted = [...rawEntries].sort((a, b) => a.filename.localeCompare(b.filename));
 

@@ -276,6 +276,16 @@ export function buildRemoteCommand(command: string, mode: SecretDeliveryMode): s
  * Collects unique non-empty secret strings (plus base64 and `user:pass` password
  * suffix variants for the stdin secret) sorted longest-first for safe redaction.
  */
+function addEncodedVariants(expanded: Set<string>, value: string): void {
+	if (value.length < 4) {
+		return;
+	}
+	expanded.add(value);
+	expanded.add(Buffer.from(value, 'utf8').toString('base64'));
+	expanded.add(encodeURIComponent(value));
+	expanded.add(new URLSearchParams({ v: value }).toString().slice(2));
+}
+
 export function expandSecretsForRedaction(
 	stdinSecret: unknown,
 	sshCredentials: Record<string, unknown>,
@@ -295,14 +305,14 @@ export function expandSecretsForRedaction(
 		expanded.add(candidate);
 	}
 
-	if (typeof stdinSecret === 'string' && stdinSecret.length >= 4) {
-		expanded.add(Buffer.from(stdinSecret, 'utf8').toString('base64'));
-		const colonIdx = stdinSecret.indexOf(':');
+	for (const expandable of [stdinSecret, sshCredentials.password, sshCredentials.passphrase]) {
+		if (typeof expandable !== 'string') {
+			continue;
+		}
+		addEncodedVariants(expanded, expandable);
+		const colonIdx = expandable.indexOf(':');
 		if (colonIdx !== -1) {
-			const passwordSuffix = stdinSecret.slice(colonIdx + 1);
-			if (passwordSuffix.length >= 4) {
-				expanded.add(passwordSuffix);
-			}
+			addEncodedVariants(expanded, expandable.slice(colonIdx + 1));
 		}
 	}
 

@@ -260,9 +260,9 @@ export class SshWithSecretStdin implements INodeType {
 						operation: ['execute'],
 					},
 				},
-				default: '/',
+				default: '',
 				required: false,
-				description: 'Optional working directory on the remote server',
+				description: 'Optional working directory on the remote server (defaults to the user home directory)',
 			},
 			// ----- File (SFTP) parameters -----
 			{
@@ -575,7 +575,7 @@ export class SshWithSecretStdin implements INodeType {
 								'/operation': ['list', 'delete'],
 							},
 						},
-						default: true,
+						default: false,
 						description:
 							'Whether to list subdirectories recursively (List) or delete non-empty directories recursively (Delete)',
 					},
@@ -613,352 +613,411 @@ export class SshWithSecretStdin implements INodeType {
 		let cachedSecretsToRedact = baseSecretsToRedact;
 
 		const returnItems: INodeExecutionData[] = [];
+		let ssh: NodeSSH | undefined;
+		let sftp: SFTPWrapper | undefined;
+		let activeConnKey: string | undefined;
 
-		for (let i = 0; i < items.length; i++) {
-			let hostKeyMismatch = false;
-			let failureCode = 'SSH-040';
-			let activeSecrets = cachedSecretsToRedact;
-			const ssh = new NodeSSH();
-			let sftp: SFTPWrapper | undefined;
+		const closeConnections = (): void => {
+			if (sftp) {
+				try {
+					sftp.end();
+				} catch {
+					// Ignore cleanup error if connection already closed
+				}
+				sftp = undefined;
+			}
+			if (ssh) {
+				try {
+					ssh.dispose();
+				} catch {
+					// Ignore dispose error
+				}
+				ssh = undefined;
+			}
+			activeConnKey = undefined;
+		};
 
-			try {
-				const rawFingerprint = this.getNodeParameter('options.hostKeyFingerprint', i, '');
-				const expectedHostDigest = parseOptionalSha256Fingerprint(rawFingerprint);
-				const readyTimeoutMs = parseOptionalTimeoutSeconds(
-					this.getNodeParameter('options.connectionTimeout', i, 0),
-					'Connection Timeout (Seconds)',
-				);
+		const ensureConnected = async (
+			connKey: string,
+			connectConfig: Parameters<NodeSSH['connect']>[0],
+			onPhase: (code: string) => void,
+		): Promise<NodeSSH> => {
+			if (ssh && activeConnKey === connKey && ssh.isConnected()) {
+				return ssh;
+			}
+			closeConnections();
+			const nextSsh = new NodeSSH();
+			onPhase('SSH-036');
+			await nextSsh.connect(connectConfig);
+			ssh = nextSsh;
+			activeConnKey = connKey;
+			return nextSsh;
+		};
 
-				if (resource === 'command') {
-					const operation = this.getNodeParameter('operation', i, 'execute') as string;
-					if (!COMMAND_OPERATIONS.has(operation)) {
-						throw new NodeFailure('SSH-016', 'Invalid Command operation.');
-					}
+		try {
+			for (let i = 0; i < items.length; i++) {
+				let hostKeyMismatch = false;
+				let failureCode = 'SSH-040';
+				let activeSecrets = cachedSecretsToRedact;
 
-					const enablePassword = Boolean(
-						this.getNodeParameter('options.enablePassword', i, false),
+				try {
+					const rawFingerprint = this.getNodeParameter('options.hostKeyFingerprint', i, '');
+					const expectedHostDigest = parseOptionalSha256Fingerprint(rawFingerprint);
+					const readyTimeoutMs = parseOptionalTimeoutSeconds(
+						this.getNodeParameter('options.connectionTimeout', i, 20),
+						'Connection Timeout (Seconds)',
 					);
-					let stdinSecret: string | undefined;
-					if (enablePassword) {
-						if (cachedStdinSecret === undefined) {
-							failureCode = 'SSH-035';
-							const stdinCredentials = (await this.getCredentials('sshPlusPassword')) as Record<
-								string,
-								unknown
-							>;
-							activeSecrets = expandSecretsForRedaction(stdinCredentials.value, sshCredentials);
-							cachedSecretsToRedact = activeSecrets;
-							cachedStdinSecret = validateStdinSecret(stdinCredentials.value);
-							failureCode = 'SSH-040';
+					const connKey = `${expectedHostDigest ? expectedHostDigest.toString('hex') : ''}:${readyTimeoutMs ?? ''}`;
+
+					if (resource === 'command') {
+						const operation = this.getNodeParameter('operation', i, 'execute') as string;
+						if (!COMMAND_OPERATIONS.has(operation)) {
+							throw new NodeFailure('SSH-016', 'Invalid Command operation.');
 						}
-						stdinSecret = cachedStdinSecret;
-					}
 
-					const command = this.getNodeParameter('command', i) as string;
-					if (typeof command !== 'string' || command.trim().length === 0) {
-						throw new NodeFailure('SSH-017', 'Command must not be empty.');
-					}
-
-					const rawCwd = this.getNodeParameter('cwd', i, '') as string;
-					const cwd =
-						typeof rawCwd === 'string' && rawCwd.trim().length > 0 ? rawCwd.trim() : undefined;
-
-					const secretMode = enablePassword
-						? (this.getNodeParameter('secretMode', i, 'stdin') as string)
-						: 'stdin';
-					if (secretMode !== 'stdin' && secretMode !== 'env') {
-						throw new NodeFailure('SSH-018', 'Invalid "Pass Secret As" mode.');
-					}
-
-					const commandTimeoutMs = parseOptionalTimeoutSeconds(
-						this.getNodeParameter('options.commandTimeout', i, 0),
-						'Command Timeout (Seconds)',
-					);
-					const includeStderrOnError = Boolean(
-						this.getNodeParameter('options.includeStderrOnError', i, false),
-					);
-					const includeStdoutOnError = Boolean(
-						this.getNodeParameter('options.includeStdoutOnError', i, false),
-					);
-
-					const connectConfig = buildSshConnectConfig({
-						authentication,
-						credentials: sshCredentials,
-						expectedHostDigest,
-						readyTimeoutMs,
-						onHostKeyMismatch: () => {
-							hostKeyMismatch = true;
-						},
-					});
-
-					failureCode = 'SSH-036';
-					await ssh.connect(connectConfig);
-
-					const execOptions: SSHExecCommandOptions = {};
-					if (stdinSecret !== undefined) {
-						execOptions.stdin = `${stdinSecret}\n`;
-					}
-					if (cwd !== undefined) {
-						execOptions.cwd = cwd;
-					}
-					if (commandTimeoutMs !== undefined) {
-						execOptions.timeout = commandTimeoutMs;
-					}
-
-					const remoteCommand =
-						stdinSecret !== undefined
-							? buildRemoteCommand(command, secretMode as 'stdin' | 'env')
-							: command;
-					failureCode = 'SSH-037';
-					const result = await ssh.execCommand(remoteCommand, execOptions);
-
-					if (result.code !== 0) {
-						throw new NodeFailure(
-							result.signal ? 'SSH-032' : 'SSH-031',
-							buildRemoteCommandErrorMessage(result.code, result.signal, {
-								stdout: result.stdout,
-								stderr: result.stderr,
-								includeStdout: includeStdoutOnError,
-								includeStderr: includeStderrOnError,
-								secrets: activeSecrets,
-							}),
+						const enablePassword = Boolean(
+							this.getNodeParameter('options.enablePassword', i, false),
 						);
-					}
+						let stdinSecret: string | undefined;
+						if (enablePassword) {
+							if (cachedStdinSecret === undefined) {
+								failureCode = 'SSH-035';
+								const stdinCredentials = (await this.getCredentials('sshPlusPassword')) as Record<
+									string,
+									unknown
+								>;
+								activeSecrets = expandSecretsForRedaction(stdinCredentials.value, sshCredentials);
+								cachedSecretsToRedact = activeSecrets;
+								cachedStdinSecret = validateStdinSecret(stdinCredentials.value);
+								failureCode = 'SSH-040';
+							}
+							stdinSecret = cachedStdinSecret;
+						}
 
-					returnItems.push({
-						json: {
-							exitCode: 0,
-							stdout: redactSecrets(result.stdout, activeSecrets),
-							stderr: redactSecrets(result.stderr, activeSecrets),
-						},
-						pairedItem: {
-							item: i,
-						},
-					});
-				} else {
-					const operation = this.getNodeParameter('operation', i, 'upload') as string;
-					if (!FILE_OPERATIONS.has(operation)) {
-						throw new NodeFailure('SSH-019', 'Invalid File operation.');
-					}
+						const command = this.getNodeParameter('command', i) as string;
+						if (typeof command !== 'string' || command.trim().length === 0) {
+							throw new NodeFailure('SSH-017', 'Command must not be empty.');
+						}
 
-					const operationTimeoutMs = parseOptionalTimeoutSeconds(
-						this.getNodeParameter('options.operationTimeout', i, 0),
-						'Operation Timeout (Seconds)',
-					);
+						const rawCwd = this.getNodeParameter('cwd', i, '') as string;
+						const cwd =
+							typeof rawCwd === 'string' && rawCwd.trim().length > 0 ? rawCwd.trim() : undefined;
 
-					const connectConfig = buildSshConnectConfig({
-						authentication,
-						credentials: sshCredentials,
-						expectedHostDigest,
-						readyTimeoutMs,
-						onHostKeyMismatch: () => {
-							hostKeyMismatch = true;
-						},
-					});
+						const secretMode = enablePassword
+							? (this.getNodeParameter('secretMode', i, 'stdin') as string)
+							: 'stdin';
+						if (secretMode !== 'stdin' && secretMode !== 'env') {
+							throw new NodeFailure('SSH-018', 'Invalid "Pass Secret As" mode.');
+						}
 
-					failureCode = 'SSH-036';
-					await ssh.connect(connectConfig);
-					failureCode = 'SSH-038';
-					sftp = await ssh.requestSFTP();
-					failureCode = 'SSH-039';
-					const activeSftp = sftp;
+						const commandTimeoutMs = parseOptionalTimeoutSeconds(
+							this.getNodeParameter('options.commandTimeout', i, 60),
+							'Command Timeout (Seconds)',
+						);
+						const includeStderrOnError = Boolean(
+							this.getNodeParameter('options.includeStderrOnError', i, false),
+						);
+						const includeStdoutOnError = Boolean(
+							this.getNodeParameter('options.includeStdoutOnError', i, false),
+						);
 
-					const runSftp = async (): Promise<INodeExecutionData[]> => {
-						if (operation === 'upload') {
-							const useBinary = Boolean(this.getNodeParameter('binaryData', i, true));
-							const remotePath = this.getNodeParameter('path', i, '') as string;
-							const explicitFileName = this.getNodeParameter('options.fileName', i, '') as string;
-							const overwrite = Boolean(this.getNodeParameter('options.overwrite', i, true));
-							const createDirectories = Boolean(
-								this.getNodeParameter('options.createDirectories', i, true),
+						const connectConfig = buildSshConnectConfig({
+							authentication,
+							credentials: sshCredentials,
+							expectedHostDigest,
+							readyTimeoutMs,
+							onHostKeyMismatch: () => {
+								hostKeyMismatch = true;
+							},
+						});
+
+						const activeSsh = await ensureConnected(connKey, connectConfig, (code) => {
+							failureCode = code;
+						});
+
+						const execOptions: SSHExecCommandOptions = {};
+						if (stdinSecret !== undefined) {
+							execOptions.stdin = `${stdinSecret}\n`;
+						}
+						if (cwd !== undefined) {
+							execOptions.cwd = cwd;
+						}
+						if (commandTimeoutMs !== undefined) {
+							execOptions.timeout = commandTimeoutMs;
+						}
+
+						const remoteCommand =
+							stdinSecret !== undefined
+								? buildRemoteCommand(command, secretMode as 'stdin' | 'env')
+								: command;
+						failureCode = 'SSH-037';
+						const result = await activeSsh.execCommand(remoteCommand, execOptions);
+
+						if (result.code !== 0) {
+							throw new NodeFailure(
+								result.signal ? 'SSH-032' : 'SSH-031',
+								buildRemoteCommandErrorMessage(result.code, result.signal, {
+									stdout: result.stdout,
+									stderr: result.stderr,
+									includeStdout: includeStdoutOnError,
+									includeStderr: includeStderrOnError,
+									secrets: activeSecrets,
+								}),
 							);
-							const atomic = Boolean(this.getNodeParameter('options.atomic', i, false));
-							const mode = parseOptionalOctalMode(this.getNodeParameter('options.mode', i, ''));
+						}
 
-							let source: Buffer | Readable;
-							let fallbackFileName = explicitFileName.trim() || undefined;
+						returnItems.push({
+							json: {
+								exitCode: 0,
+								stdout: redactSecrets(result.stdout, activeSecrets),
+								stderr: redactSecrets(result.stderr, activeSecrets),
+							},
+							pairedItem: {
+								item: i,
+							},
+						});
+					} else {
+						const operation = this.getNodeParameter('operation', i, 'upload') as string;
+						if (!FILE_OPERATIONS.has(operation)) {
+							throw new NodeFailure('SSH-019', 'Invalid File operation.');
+						}
 
-							if (useBinary) {
+						const operationTimeoutMs = parseOptionalTimeoutSeconds(
+							this.getNodeParameter('options.operationTimeout', i, 60),
+							'Operation Timeout (Seconds)',
+						);
+
+						const connectConfig = buildSshConnectConfig({
+							authentication,
+							credentials: sshCredentials,
+							expectedHostDigest,
+							readyTimeoutMs,
+							onHostKeyMismatch: () => {
+								hostKeyMismatch = true;
+							},
+						});
+
+						const activeSsh = await ensureConnected(connKey, connectConfig, (code) => {
+							failureCode = code;
+						});
+						if (!sftp) {
+							failureCode = 'SSH-038';
+							const nextSftp = await activeSsh.requestSFTP();
+							nextSftp.once('close', () => {
+								if (sftp === nextSftp) {
+									sftp = undefined;
+								}
+							});
+							nextSftp.once('end', () => {
+								if (sftp === nextSftp) {
+									sftp = undefined;
+								}
+							});
+							sftp = nextSftp;
+						}
+						failureCode = 'SSH-039';
+						const activeSftp = sftp;
+
+						const runSftp = async (): Promise<INodeExecutionData[]> => {
+							if (operation === 'upload') {
+								const useBinary = Boolean(this.getNodeParameter('binaryData', i, true));
+								const remotePath = this.getNodeParameter('path', i, '') as string;
+								const explicitFileName = this.getNodeParameter('options.fileName', i, '') as string;
+								const overwrite = Boolean(this.getNodeParameter('options.overwrite', i, true));
+								const createDirectories = Boolean(
+									this.getNodeParameter('options.createDirectories', i, true),
+								);
+								const atomic = Boolean(this.getNodeParameter('options.atomic', i, true));
+								const mode = parseOptionalOctalMode(this.getNodeParameter('options.mode', i, ''));
+
+								let source: Buffer | Readable;
+								let fallbackFileName = explicitFileName.trim() || undefined;
+
+								if (useBinary) {
+									const binaryPropertyName = this.getNodeParameter(
+										'binaryPropertyName',
+										i,
+										'data',
+									) as string;
+									const binaryMetadata = this.helpers.assertBinaryData(i, binaryPropertyName);
+									if (!fallbackFileName && binaryMetadata.fileName) {
+										fallbackFileName = binaryMetadata.fileName;
+									}
+									source = binaryMetadata.id
+										? await this.helpers.getBinaryStream(binaryMetadata.id)
+										: await this.helpers.getBinaryDataBuffer(i, binaryPropertyName);
+								} else {
+									const fileContent = this.getNodeParameter('fileContent', i, '') as string;
+									source = Buffer.from(fileContent, 'utf8');
+								}
+
+								const targetPath = resolveUploadTargetPath(remotePath, fallbackFileName);
+								const uploadResult = await sftpUploadContent(activeSftp, source, targetPath, {
+									overwrite,
+									createDirectories,
+									atomic,
+									mode,
+								});
+								return [
+									{
+										json: { ...uploadResult },
+										pairedItem: { item: i },
+									},
+								];
+							}
+
+							if (operation === 'download') {
+								const remotePath = normalizeRemotePath(
+									this.getNodeParameter('path', i, ''),
+									'Remote Path',
+								);
 								const binaryPropertyName = this.getNodeParameter(
 									'binaryPropertyName',
 									i,
 									'data',
 								) as string;
-								const binaryMetadata = this.helpers.assertBinaryData(i, binaryPropertyName);
-								if (!fallbackFileName && binaryMetadata.fileName) {
-									fallbackFileName = binaryMetadata.fileName;
+								if (!binaryPropertyName.trim()) {
+									throw new NodeFailure('SSH-029', 'Put Output File in Field must not be empty.');
 								}
-								source = binaryMetadata.id
-									? await this.helpers.getBinaryStream(binaryMetadata.id)
-									: await this.helpers.getBinaryDataBuffer(i, binaryPropertyName);
-							} else {
-								const fileContent = this.getNodeParameter('fileContent', i, '') as string;
-								source = Buffer.from(fileContent, 'utf8');
-							}
+								const explicitFileName = (
+									this.getNodeParameter('options.fileName', i, '') as string
+								).trim();
 
-							const targetPath = resolveUploadTargetPath(remotePath, fallbackFileName);
-							const uploadResult = await sftpUploadContent(activeSftp, source, targetPath, {
-								overwrite,
-								createDirectories,
-								atomic,
-								mode,
-							});
-							return [
-								{
-									json: { ...uploadResult },
-									pairedItem: { item: i },
-								},
-							];
-						}
+								const stats = await sftpStatOptional(activeSftp, remotePath, true);
+								if (!stats) {
+									throw new NodeFailure('SSH-026', `Remote file "${remotePath}" does not exist.`);
+								}
+								if (stats.isDirectory()) {
+									throw new NodeFailure('SSH-030', `Remote path "${remotePath}" is a directory, not a file.`);
+								}
 
-						if (operation === 'download') {
-							const remotePath = normalizeRemotePath(
-								this.getNodeParameter('path', i, ''),
-								'Remote Path',
-							);
-							const binaryPropertyName = this.getNodeParameter(
-								'binaryPropertyName',
-								i,
-								'data',
-							) as string;
-							if (!binaryPropertyName.trim()) {
-								throw new NodeFailure('SSH-029', 'Put Output File in Field must not be empty.');
-							}
-							const explicitFileName = (
-								this.getNodeParameter('options.fileName', i, '') as string
-							).trim();
-
-							const stats = await sftpStatOptional(activeSftp, remotePath, true);
-							if (!stats) {
-								throw new NodeFailure('SSH-026', `Remote file "${remotePath}" does not exist.`);
-							}
-							if (stats.isDirectory()) {
-								throw new NodeFailure('SSH-030', `Remote path "${remotePath}" is a directory, not a file.`);
-							}
-
-							const outputFileName = explicitFileName || path.posix.basename(remotePath) || 'file';
-							const readStream = activeSftp.createReadStream(remotePath);
-							const prepared = await this.helpers.prepareBinaryData(readStream, outputFileName);
-							return [
-								{
-									json: {
-										downloaded: true,
-										path: remotePath,
-										fileName: outputFileName,
-										size: stats.size ?? 0,
+								const outputFileName = explicitFileName || path.posix.basename(remotePath) || 'file';
+								const readStream = activeSftp.createReadStream(remotePath);
+								const prepared = await this.helpers.prepareBinaryData(readStream, outputFileName);
+								return [
+									{
+										json: {
+											downloaded: true,
+											path: remotePath,
+											fileName: outputFileName,
+											size: stats.size ?? 0,
+										},
+										binary: {
+											[binaryPropertyName]: prepared,
+										},
+										pairedItem: { item: i },
 									},
-									binary: {
-										[binaryPropertyName]: prepared,
-									},
+								];
+							}
+
+							if (operation === 'list') {
+								const remotePath = this.getNodeParameter('path', i, '/') as string;
+								const recursive = Boolean(this.getNodeParameter('options.recursive', i, false));
+								const followSymlinks = Boolean(
+									this.getNodeParameter('options.followSymlinks', i, false),
+								);
+								const entries = await sftpListEntries(activeSftp, remotePath, {
+									recursive,
+									followSymlinks,
+								});
+								return entries.map((entry) => ({
+									json: { ...entry },
 									pairedItem: { item: i },
-								},
-							];
-						}
+								}));
+							}
 
-						if (operation === 'list') {
-							const remotePath = this.getNodeParameter('path', i, '/') as string;
-							const recursive = Boolean(this.getNodeParameter('options.recursive', i, false));
-							const followSymlinks = Boolean(
-								this.getNodeParameter('options.followSymlinks', i, false),
-							);
-							const entries = await sftpListEntries(activeSftp, remotePath, {
-								recursive,
-								followSymlinks,
-							});
-							return entries.map((entry) => ({
-								json: { ...entry },
-								pairedItem: { item: i },
-							}));
-						}
+							if (operation === 'delete') {
+								const remotePath = this.getNodeParameter('path', i, '') as string;
+								const recursive = Boolean(this.getNodeParameter('options.recursive', i, false));
+								const deleted = await sftpDeletePath(activeSftp, remotePath, recursive);
+								return [
+									{
+										json: { ...deleted },
+										pairedItem: { item: i },
+									},
+								];
+							}
 
-						if (operation === 'delete') {
+							if (operation === 'rename') {
+								const oldPath = this.getNodeParameter('oldPath', i, '') as string;
+								const newPath = this.getNodeParameter('newPath', i, '') as string;
+								const overwrite = Boolean(this.getNodeParameter('options.overwrite', i, true));
+								const renamed = await sftpRenamePath(activeSftp, oldPath, newPath, overwrite);
+								return [
+									{
+										json: { ...renamed },
+										pairedItem: { item: i },
+									},
+								];
+							}
+
+							// createDirectory
 							const remotePath = this.getNodeParameter('path', i, '') as string;
-							const recursive = Boolean(this.getNodeParameter('options.recursive', i, false));
-							const deleted = await sftpDeletePath(activeSftp, remotePath, recursive);
+							const createDirectories = Boolean(
+								this.getNodeParameter('options.createDirectories', i, true),
+							);
+							const mode = parseOptionalOctalMode(this.getNodeParameter('options.mode', i, ''));
+							const created = await sftpCreateDirectory(
+								activeSftp,
+								remotePath,
+								createDirectories,
+								mode,
+							);
 							return [
 								{
-									json: { ...deleted },
+									json: { ...created },
 									pairedItem: { item: i },
 								},
 							];
-						}
+						};
 
-						if (operation === 'rename') {
-							const oldPath = this.getNodeParameter('oldPath', i, '') as string;
-							const newPath = this.getNodeParameter('newPath', i, '') as string;
-							const overwrite = Boolean(this.getNodeParameter('options.overwrite', i, true));
-							const renamed = await sftpRenamePath(activeSftp, oldPath, newPath, overwrite);
-							return [
-								{
-									json: { ...renamed },
-									pairedItem: { item: i },
-								},
-							];
-						}
-
-						// createDirectory
-						const remotePath = this.getNodeParameter('path', i, '') as string;
-						const createDirectories = Boolean(
-							this.getNodeParameter('options.createDirectories', i, true),
+						const sftpResults = await withOperationTimeout(
+							runSftp(),
+							operationTimeoutMs,
+							closeConnections,
+							'SFTP operation',
 						);
-						const mode = parseOptionalOctalMode(this.getNodeParameter('options.mode', i, ''));
-						const created = await sftpCreateDirectory(
-							activeSftp,
-							remotePath,
-							createDirectories,
-							mode,
-						);
-						return [
-							{
-								json: { ...created },
-								pairedItem: { item: i },
-							},
-						];
-					};
-
-					const sftpResults = await withOperationTimeout(
-						runSftp(),
-						operationTimeoutMs,
-						() => {
-							try {
-								activeSftp.end();
-							} catch {
-								// Ignore close errors on timeout cleanup
-							}
-							ssh.dispose();
-						},
-						'SFTP operation',
-					);
-					returnItems.push(...sftpResults);
-				}
-			} catch (error) {
-				const safeMessage = formatFailure(
-					error,
-					sanitizeErrorMessage(error, activeSecrets, hostKeyMismatch),
-					hostKeyMismatch ? 'SSH-033' : failureCode,
-				);
-				if (this.continueOnFail()) {
-					returnItems.push({
-						json: {
-							error: safeMessage,
-						},
-						pairedItem: {
-							item: i,
-						},
-					});
-					continue;
-				}
-				throw new NodeOperationError(this.getNode(), safeMessage, { itemIndex: i });
-			} finally {
-				if (sftp) {
-					try {
-						sftp.end();
-					} catch {
-						// Ignore cleanup error if connection already closed
+						returnItems.push(...sftpResults);
 					}
+				} catch (error) {
+					if (
+						hostKeyMismatch ||
+						failureCode === 'SSH-036' ||
+						failureCode === 'SSH-037' ||
+						failureCode === 'SSH-038' ||
+						!ssh?.isConnected()
+					) {
+						closeConnections();
+					} else if (failureCode === 'SSH-039' && !(error instanceof NodeFailure)) {
+						try {
+							sftp?.end();
+						} catch {
+							// Ignore SFTP close errors
+						}
+						sftp = undefined;
+					}
+
+					const safeMessage = formatFailure(
+						error,
+						sanitizeErrorMessage(error, activeSecrets, hostKeyMismatch),
+						hostKeyMismatch ? 'SSH-033' : failureCode,
+					);
+					if (this.continueOnFail()) {
+						returnItems.push({
+							json: {
+								error: safeMessage,
+							},
+							pairedItem: {
+								item: i,
+							},
+						});
+						continue;
+					}
+					throw new NodeOperationError(this.getNode(), safeMessage, { itemIndex: i });
 				}
-				ssh.dispose();
 			}
+		} finally {
+			closeConnections();
 		}
 
 		return [returnItems];
