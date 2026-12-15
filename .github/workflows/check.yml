@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   trivy:
-    uses: ./.github/workflows/trivy.yml
+    uses: yrmuq/.github/.github/workflows/trivy.yml@main
   project:
     uses: yrmuq/.github/.github/workflows/project-check.yml@main
   check:
