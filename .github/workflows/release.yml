@@ -3,6 +3,10 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      npm_recovery_run:
+        description: Original release run ID to resume npm publication only (leave empty for a new release)
+        type: string
+        required: false
       bump:
         type: choice
         options: [minor, major, patch]
@@ -27,6 +31,7 @@ jobs:
     uses: yrmuq/.github/.github/workflows/release.yml@main
     with:
       bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
+      npm_recovery_run: ${{ inputs.npm_recovery_run || '' }}
       fixes_only: ${{ inputs.fixes_only || false }}
     secrets:
       RELEASE_PUSH_TOKEN: ${{ secrets.NODES_RELEASE_TOKEN }}
