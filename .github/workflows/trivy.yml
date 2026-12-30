@@ -1,9 +1,13 @@
 name: Trivy
-run-name: Trivy ${{ inputs.premerge && 'pre-merge' || 'scan' }} ${{ inputs.source_sha || github.sha }}
+run-name: Trivy ${{ inputs.candidate && 'candidate' || inputs.premerge && 'pre-merge' || 'scan' }} ${{ inputs.source_sha || github.sha }}
 
 on:
   workflow_dispatch:
     inputs:
+      candidate:
+        description: Optional main merge commit to validate against the scanned dev and current main
+        type: string
+        required: false
       source_sha:
         description: Exact checkout SHA
         type: string
@@ -20,7 +24,14 @@ permissions:
   contents: read
 
 jobs:
+  promote:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.candidate != '' && inputs.source_sha == github.sha
+    permissions: {contents: read, actions: read, pull-requests: read, statuses: write}
+    uses: yrmuq/.github/.github/workflows/promote.yml@main
+    with:
+      candidate: ${{ inputs.candidate }}
   trivy:
+    if: inputs.candidate == ''
     uses: yrmuq/.github/.github/workflows/trivy.yml@main
     with:
       source_sha: ${{ inputs.source_sha || github.sha }}

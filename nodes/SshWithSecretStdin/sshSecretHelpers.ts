@@ -1,9 +1,10 @@
 import { NodeFailure } from './errors';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import type { Config } from 'node-ssh';
+import type { Config, NodeSSH, SSHExecCommandOptions } from 'node-ssh';
 
 const SHA256_BYTES = 32;
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_ERROR_OUTPUT_MAX_CHARS = 4000;
 const DISALLOWED_SECRET_CHARS_RE = /[\r\n\u0085\u2028\u2029\0]/;
 const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g;
@@ -188,16 +189,24 @@ export async function withOperationTimeout<T>(
 	timeoutMs: number | undefined,
 	onTimeout: () => void,
 	operationLabel: string,
+	signal?: AbortSignal,
 ): Promise<T> {
-	if (timeoutMs === undefined) {
+	if (timeoutMs === undefined && !signal) {
 		return promise;
 	}
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
 	try {
 		return await Promise.race([
 			promise,
 			new Promise<never>((_resolve, reject) => {
+				if (signal) {
+					onAbort = () => reject(new NodeFailure('SSH-051', 'Execution cancelled.'));
+					if (signal.aborted) return onAbort();
+					signal.addEventListener('abort', onAbort, { once: true });
+				}
+				if (timeoutMs === undefined) return;
 				timer = setTimeout(() => {
 					try {
 						onTimeout();
@@ -208,6 +217,7 @@ export async function withOperationTimeout<T>(
 			}),
 		]);
 	} finally {
+		if (onAbort) signal?.removeEventListener('abort', onAbort);
 		if (timer !== undefined) {
 			clearTimeout(timer);
 		}
@@ -261,6 +271,45 @@ export function buildRemoteCommandErrorMessage(
 
 export type SecretDeliveryMode = 'stdin' | 'env';
 
+export async function executeBoundedCommand(
+	ssh: NodeSSH,
+	command: string,
+	options: SSHExecCommandOptions,
+) {
+	const stdout: Buffer[] = [];
+	const stderr: Buffer[] = [];
+	const outputLimit = new AbortController();
+	let bytes = 0;
+	const collect = (target: Buffer[]) => (chunk: Buffer) => {
+		bytes += chunk.length;
+		if (bytes > MAX_OUTPUT_BYTES) {
+			const error = new NodeFailure('SSH-048', 'Remote command output exceeded 16 MiB.');
+			outputLimit.abort(error);
+			throw error;
+		}
+		target.push(chunk);
+	};
+	try {
+		const result = await ssh.execCommand(command, {
+			...options,
+			signal: options.signal ? AbortSignal.any([options.signal, outputLimit.signal]) : outputLimit.signal,
+			noBuffer: true,
+			onStdout: collect(stdout),
+			onStderr: collect(stderr),
+		});
+		return {
+			...result,
+			stdout: Buffer.concat(stdout).toString('utf8'),
+			stderr: Buffer.concat(stderr).toString('utf8'),
+		};
+	} catch (error) {
+		if ((error as { code?: string })?.code === 'ETIMEDOUT') {
+			throw new NodeFailure('SSH-049', 'Remote command timed out.');
+		}
+		throw error;
+	}
+}
+
 /**
  * Wraps the user command so the single-line secret sent over stdin is either
  * fed directly to the command (`stdin`) or exported as `$SSH_SECRET` (`env`).
@@ -277,7 +326,7 @@ export function buildRemoteCommand(command: string, mode: SecretDeliveryMode): s
  * suffix variants for the stdin secret) sorted longest-first for safe redaction.
  */
 function addEncodedVariants(expanded: Set<string>, value: string): void {
-	if (value.length < 4) {
+	if (!value) {
 		return;
 	}
 	expanded.add(value);
@@ -331,8 +380,10 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
 		if (!secret) continue;
 		if (secret.length >= 4) {
 			result = result.split(secret).join('[REDACTED]');
-		} else if (result.trim() === secret) {
-			result = '[REDACTED]';
+		} else {
+			const literal = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			const boundary = '[\\p{L}\\p{N}_]';
+			result = result.replace(new RegExp('(?<!' + boundary + ')' + literal + '(?!' + boundary + ')', 'gu'), '[REDACTED]');
 		}
 	}
 

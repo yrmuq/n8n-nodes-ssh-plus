@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       reservation:
-        description: Unpublished draft ID to cancel
+        description: Unpublished draft ID, or 0 for a verified reservation without a draft
         type: string
         required: true
       commit:

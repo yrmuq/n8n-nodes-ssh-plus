@@ -8,6 +8,8 @@ import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import type { IBinaryData, IExecuteFunctions, INode, INodeExecutionData, INodeParameters } from 'n8n-workflow';
 import { NodeHelpers, NodeOperationError } from 'n8n-workflow';
+import { NodeSSH } from 'node-ssh';
+import type { SFTPWrapper } from 'ssh2';
 import { Server, utils as ssh2Utils } from 'ssh2';
 import { SshStdinSecret } from '../credentials/SshStdinSecret.credentials';
 import { SshWithSecretStdin } from '../nodes/SshWithSecretStdin/SshWithSecretStdin.node';
@@ -19,6 +21,8 @@ interface CapturedExec {
 	command: string;
 	ptyRequested: boolean;
 	stdinReceived: string;
+	stopped?: boolean;
+	terminationRequested?: boolean;
 }
 
 interface TestSshServer {
@@ -126,7 +130,14 @@ async function startTestSshServer(options: {
 		sftpDelayMs: 0,
 	};
 
-	const server = new Server({ hostKeys: [hostPrivateKey] }, (client) => {
+	const server = new Server({
+		hostKeys: [hostPrivateKey],
+		// ssh2 ignores session signal events after stdin EOF, so observe the request at arrival.
+		debug: (line) => {
+			const last = execLog.at(-1);
+			if (last && /Inbound: CHANNEL_REQUEST .*signal: TERM/.test(line)) last.terminationRequested = true;
+		},
+	}, (client) => {
 		state.activeConnections += 1;
 		state.totalConnections += 1;
 
@@ -199,6 +210,16 @@ async function startTestSshServer(options: {
 						},
 						stdio: ['pipe', 'pipe', 'pipe'],
 					});
+					session.once('signal', (_accept, _reject, info) => {
+						if (info.name === 'TERM' || info.name === 'SIGTERM') {
+							captured.terminationRequested = true;
+							child.kill('SIGTERM');
+						}
+					});
+					const stop = () => {
+						if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+					};
+					client.once('close', stop);
 
 					stream.on('data', (chunk: Buffer) => {
 						captured.stdinReceived += chunk.toString('utf8');
@@ -215,6 +236,9 @@ async function startTestSshServer(options: {
 						stream.stderr.write(chunk);
 					});
 					child.on('close', (code, signal) => {
+						captured.stopped = true;
+						client.off('close', stop);
+						if (stream.destroyed) return;
 						if (code !== null) {
 							stream.exit(code);
 						} else if (signal) {
@@ -244,6 +268,16 @@ async function startTestSshServer(options: {
 						}
 					};
 
+					sftp.on('REALPATH', (reqId, remotePath) => {
+						try {
+							const local = fs.realpathSync(mapSftpToLocalPath(options.sftpRoot, remotePath));
+							const filename = '/' + path.relative(options.sftpRoot, local);
+							sftp.name(reqId, [{ filename, longname: filename, attrs: toSftpAttrs(fs.statSync(local)) }]);
+						} catch (error) {
+							sftp.status(reqId, mapFsErrorToStatus(error));
+						}
+					});
+
 					sftp.on('OPEN', (reqId, filename, flags, attrs) => {
 						withOptionalDelay(() => {
 							try {
@@ -253,7 +287,7 @@ async function startTestSshServer(options: {
 									sftp.status(reqId, SFTP_STATUS.BAD_MESSAGE);
 									return;
 								}
-								const mode = attrs?.mode ? attrs.mode & 0o777 : 0o666;
+								const mode = attrs?.mode !== undefined ? attrs.mode & 0o777 : 0o666;
 								const fd = fs.openSync(localPath, modeStr, mode);
 								const id = nextHandleId++;
 								openFiles.set(id, { fd, path: localPath });
@@ -520,6 +554,8 @@ function createMockExecuteContext(opts: {
 	continueOnFail?: boolean;
 	inputItems?: INodeExecutionData[];
 	binaryBuffers?: Map<string, Buffer>;
+	itemCredentials?: Record<string, Record<string, unknown>>[];
+	signal?: AbortSignal;
 }): IExecuteFunctions {
 	const fakeNode: INode = {
 		id: 'test-node-1',
@@ -555,8 +591,9 @@ function createMockExecuteContext(opts: {
 			}
 			return fallback;
 		},
-		getCredentials: async (type: string) => {
-			const cred = opts.credentials[type];
+		getExecutionCancelSignal: () => opts.signal,
+		getCredentials: async (type: string, index = 0) => {
+			const cred = (opts.itemCredentials?.[index] ?? opts.credentials)[type];
 			if (!cred) {
 				throw new Error(`Missing test credential: ${type}`);
 			}
@@ -620,6 +657,12 @@ describe('SshWithSecretStdin node integration', () => {
 	let sftpRoot: string;
 	let sevenZipPath: string | null;
 	let sshServer: TestSshServer;
+
+	async function waitForDisconnect(): Promise<void> {
+		for (let attempt = 0; attempt < 100 && sshServer.activeConnections > 0; attempt++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+	}
 
 	before(async () => {
 		workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-ssh-stdin-test-'));
@@ -865,7 +908,7 @@ describe('SshWithSecretStdin node integration', () => {
 		assert.equal(lastExec.stdinReceived, `${testSecret}\n`, 'Must pass secret + single newline');
 		assert.ok(!lastExec.command.includes(testSecret), 'Secret must not appear in command');
 
-		await new Promise((r) => setTimeout(r, 30));
+		await waitForDisconnect();
 		assert.equal(sshServer.activeConnections, 0, 'SSH connection must be closed in finally');
 
 		execFileSync(sevenZipPath, ['t', `-p${testSecret}`, archivePath], { stdio: 'pipe' });
@@ -1033,7 +1076,7 @@ describe('SshWithSecretStdin node integration', () => {
 		assert.ok(!JSON.stringify(cofResult).includes(leakedSecret));
 	});
 
-	it('enforces Command Timeout and kills hanging commands cleanly', async () => {
+	it('requests termination on timeout and verifies the test server reaps its child', async () => {
 		const node = new SshWithSecretStdin();
 		const startedAt = Date.now();
 		await assert.rejects(
@@ -1045,7 +1088,7 @@ describe('SshWithSecretStdin node integration', () => {
 							resource: 'command',
 							operation: 'execute',
 							options: { commandTimeout: 0.2 },
-							command: 'sleep 5',
+							command: 'exec sleep 5',
 							cwd: '',
 						},
 						credentials: {
@@ -1060,12 +1103,17 @@ describe('SshWithSecretStdin node integration', () => {
 				),
 			(err: unknown) => {
 				assert.ok(err instanceof NodeOperationError);
-				assert.match(err.message, /timed out/i);
+				assert.match(err.message, /SSH-049.*timed out/i);
 				return true;
 			},
 		);
 		assert.ok(Date.now() - startedAt < 2500, 'Timeout should abort quickly before sleep 5 finishes');
-		await new Promise((r) => setTimeout(r, 40));
+		const timedOut = sshServer.execLog.at(-1)!;
+		for (let n = 0; n < 40 && (!timedOut.stopped || sshServer.activeConnections); n++) {
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		assert.equal(timedOut.terminationRequested, true);
+		assert.equal(timedOut.stopped, true);
 		assert.equal(sshServer.activeConnections, 0);
 	});
 
@@ -1190,11 +1238,12 @@ describe('SshWithSecretStdin node integration', () => {
 			(err: unknown) => {
 				assert.ok(err instanceof NodeOperationError);
 				assert.ok(!err.message.includes(secret));
+				assert.match(err.message, /SSH-050/);
 				return true;
 			},
 		);
 
-		await new Promise((r) => setTimeout(r, 30));
+		await waitForDisconnect();
 		assert.equal(sshServer.activeConnections, 0);
 	});
 
@@ -1478,8 +1527,111 @@ printf 'debug %s' "${secret.split(':')[1]}" >&2`,
 			sshServer.sftpDelayMs = 0;
 		}
 
-		await new Promise((r) => setTimeout(r, 40));
+		await waitForDisconnect();
 		assert.equal(sshServer.activeConnections, 0);
+	});
+
+	it('resolves login and stdin credentials per item and continues after unavailable credentials', async () => {
+		const sshPassword = { host: '127.0.0.1', port: sshServer.port, username: 'backupuser', password: 'SshLoginPass#99' };
+		const before = sshServer.execLog.length;
+		const node = new SshWithSecretStdin();
+		const ctx = createMockExecuteContext({
+			parameters: { authentication: 'password', command: 'cat', options: { enablePassword: true } },
+			inputItems: Array.from({ length: 4 }, () => ({ json: {} })),
+			credentials: {},
+			itemCredentials: [
+				{ sshPassword, sshPlusPassword: { value: 'sample-A' } },
+				{},
+				{ sshPassword, sshPlusPassword: { value: 'sample-B' } },
+				{ sshPassword: { ...sshPassword, password: 'wrong' }, sshPlusPassword: { value: 'sample-C' } },
+			],
+			continueOnFail: true,
+		});
+		const [items] = await node.execute.call(ctx);
+		assert.equal(items.length, 4);
+		assert.deepEqual(sshServer.execLog.slice(before).map((e) => e.stdinReceived), ['sample-A\n', 'sample-B\n']);
+		assert.equal(items[0].json.stdout, '[REDACTED]');
+		assert.match(String(items[1].json.error), /SSH-034/);
+		assert.deepEqual(items[1].pairedItem, { item: 1 });
+		assert.equal(items[2].json.stdout, '[REDACTED]');
+		assert.match(String(items[3].json.error), /SSH-036/);
+	});
+
+	it('cancels the active command and never starts the next item, even with Continue On Fail', async () => {
+		const before = sshServer.execLog.length;
+		const controller = new AbortController();
+		const ctx = createMockExecuteContext({
+			parameters: { authentication: 'password', command: 'exec sleep 5' },
+			inputItems: [{ json: {} }, { json: {} }],
+			credentials: {
+				sshPassword: { host: '127.0.0.1', port: sshServer.port, username: 'backupuser', password: 'SshLoginPass#99' },
+			},
+			signal: controller.signal,
+			continueOnFail: true,
+		});
+		const execution = new SshWithSecretStdin().execute.call(ctx);
+		const rejection = assert.rejects(execution, /SSH-051/);
+		for (let n = 0; n < 100 && sshServer.execLog.length === before; n++) {
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		controller.abort();
+		await rejection;
+		assert.equal(sshServer.execLog.length, before + 1);
+	});
+
+	it('times out SFTP opening and closes a late channel without starting an operation', async (t) => {
+		let ended = false;
+		t.mock.method(NodeSSH.prototype, 'requestSFTP', async () => {
+			await new Promise((resolve) => setTimeout(resolve, 75));
+			return { end: () => { ended = true; } } as unknown as SFTPWrapper;
+		});
+		const ctx = createMockExecuteContext({
+			parameters: { authentication: 'password', resource: 'file', operation: 'list', path: '/', options: { operationTimeout: 0.01 } },
+			credentials: {
+				sshPassword: { host: '127.0.0.1', port: sshServer.port, username: 'backupuser', password: 'SshLoginPass#99' },
+			},
+		});
+		await assert.rejects(new SshWithSecretStdin().execute.call(ctx), /SSH-008/);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.ok(ended);
+	});
+
+	it('cancels a stalled SFTP open even with the operation timeout off', async (t) => {
+		const controller = new AbortController();
+		t.mock.method(NodeSSH.prototype, 'requestSFTP', () => {
+			queueMicrotask(() => controller.abort());
+			return new Promise(() => {});
+		});
+		const ctx = createMockExecuteContext({
+			parameters: { authentication: 'password', resource: 'file', operation: 'list', path: '/', options: { operationTimeout: 0 } },
+			credentials: {
+				sshPassword: { host: '127.0.0.1', port: sshServer.port, username: 'backupuser', password: 'SshLoginPass#99' },
+			},
+			signal: controller.signal,
+		});
+		await assert.rejects(new SshWithSecretStdin().execute.call(ctx), /SSH-051/);
+	});
+
+	it('returns a large directory without spreading the results into call arguments', async (t) => {
+		const count = 150_000;
+		t.mock.method(NodeSSH.prototype, 'requestSFTP', async () => ({
+			end() {},
+			once() {},
+			readdir(_path: string, cb: Function) {
+				cb(null, Array.from({ length: count }, (_, i) => ({
+					filename: String(i).padStart(6, '0'), attrs: { mode: 0o100600 },
+				})));
+			},
+		}));
+		const ctx = createMockExecuteContext({
+			parameters: { authentication: 'password', resource: 'file', operation: 'list', path: '/' },
+			credentials: {
+				sshPassword: { host: '127.0.0.1', port: sshServer.port, username: 'backupuser', password: 'SshLoginPass#99' },
+			},
+		});
+		const [items] = await new SshWithSecretStdin().execute.call(ctx);
+		assert.equal(items.length, count);
+		assert.equal(items.at(-1)?.json.name, '149999');
 	});
 
 	it('uses safe schema defaults, reuses SSH/SFTP connections across items, and leaves no active connections', async () => {
@@ -1517,7 +1669,7 @@ printf 'debug %s' "${secret.split(':')[1]}" >&2`,
 		);
 		assert.equal(cmdOut[0].length, 3);
 		assert.equal(sshServer.totalConnections - beforeCmdConns, 1);
-		await new Promise((r) => setTimeout(r, 30));
+		await waitForDisconnect();
 		assert.equal(sshServer.activeConnections, 0);
 
 		const beforeSftpConns = sshServer.totalConnections;
@@ -1537,8 +1689,9 @@ printf 'debug %s' "${secret.split(':')[1]}" >&2`,
 			}),
 		);
 		assert.equal(uploadOut[0].length, 2);
+		assert.equal(fs.statSync(path.join(sftpRoot, 'reused/item.txt')).mode & 0o777, 0o600);
 		assert.equal(sshServer.totalConnections - beforeSftpConns, 1);
-		await new Promise((r) => setTimeout(r, 30));
+		await waitForDisconnect();
 		assert.equal(sshServer.activeConnections, 0);
 
 		// Non-recursive delete (default options: {}) refuses to delete non-empty directory
@@ -1578,7 +1731,7 @@ printf 'debug %s' "${secret.split(':')[1]}" >&2`,
 			}),
 		);
 		assert.equal(fs.existsSync(path.join(sftpRoot, 'reused')), false);
-		await new Promise((r) => setTimeout(r, 30));
+		await waitForDisconnect();
 		assert.equal(sshServer.activeConnections, 0);
 	});
 });

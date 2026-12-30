@@ -56,7 +56,7 @@ export interface SftpRenameResult {
 }
 
 export interface SftpCreateDirectoryResult {
-	created: true;
+	created: boolean;
 	path: string;
 }
 
@@ -200,7 +200,7 @@ export function resolveUploadTargetPath(remotePath: string, fileName?: string): 
 	if (!normalized.endsWith('/')) {
 		return normalized;
 	}
-	const cleanName = typeof fileName === 'string' ? path.posix.basename(fileName.trim()) : '';
+	const cleanName = typeof fileName === 'string' ? fileName.trim().split(/[\\/]/).at(-1) : '';
 	if (!cleanName || cleanName === '.' || cleanName === '..') {
 		throw new NodeFailure(
 			'SSH-022',
@@ -256,15 +256,13 @@ export async function sftpCreateDirectory(
 		if (!isDirectoryFromStats(existing)) {
 			throw new NodeFailure('SSH-023', `Remote path "${cleanPath}" already exists and is not a directory.`);
 		}
-		if (mode !== undefined) {
-			await sftpVoidCall((cb) => sftp.chmod(cleanPath, mode, cb));
-		}
-		return { created: true, path: cleanPath };
+		return { created: false, path: cleanPath };
 	}
 
 	const isAbsolute = cleanPath.startsWith('/');
 	const segments = cleanPath.split('/').filter((segment) => segment.length > 0);
 	let current = isAbsolute ? '' : '.';
+	let created = false;
 
 	for (const segment of segments) {
 		current = current === '' ? `/${segment}` : current === '.' ? segment : `${current}/${segment}`;
@@ -278,6 +276,7 @@ export async function sftpCreateDirectory(
 		const targetAttrs = current === cleanPath ? attrs : undefined;
 		try {
 			await sftpVoidCall((cb) => (targetAttrs ? sftp.mkdir(current, targetAttrs, cb) : sftp.mkdir(current, cb)));
+			if (current === cleanPath) created = true;
 		} catch (error) {
 			// Handle concurrent mkdir creation by re-checking whether it became a directory
 			const raced = await sftpStatOptional(sftp, current, true);
@@ -287,11 +286,11 @@ export async function sftpCreateDirectory(
 		}
 	}
 
-	if (mode !== undefined) {
+	if (created && mode !== undefined) {
 		await sftpVoidCall((cb) => sftp.chmod(cleanPath, mode, cb));
 	}
 
-	return { created: true, path: cleanPath };
+	return { created, path: cleanPath };
 }
 
 async function sftpReplacePath(
@@ -302,20 +301,19 @@ async function sftpReplacePath(
 	try {
 		await sftpVoidCall((cb) => sftp.ext_openssh_rename(srcPath, destPath, cb));
 		return;
-	} catch {
-		// Fall back to standard SFTP rename if server does not advertise posix-rename@openssh.com
+	} catch (error) {
+		const unsupported = (error as { code?: number })?.code === 8 ||
+			(error instanceof Error && error.message === 'Server does not support this extended request');
+		if (!unsupported) throw error;
 	}
 
 	try {
 		await sftpVoidCall((cb) => sftp.rename(srcPath, destPath, cb));
-	} catch (renameErr) {
-		const destStat = await sftpStatOptional(sftp, destPath, false);
-		if (destStat && !isDirectoryFromStats(destStat)) {
-			await sftpVoidCall((cb) => sftp.unlink(destPath, cb));
-			await sftpVoidCall((cb) => sftp.rename(srcPath, destPath, cb));
-			return;
+	} catch (error) {
+		if (await sftpStatOptional(sftp, destPath, false)) {
+			throw new NodeFailure('SSH-041', 'Rename failed without removing the existing destination.');
 		}
-		throw renameErr;
+		throw error;
 	}
 }
 
@@ -324,6 +322,19 @@ async function sftpReplacePath(
  * overwrite checks, recursive parent creation, atomic temp-file swaps, and `chmod`.
  */
 export async function sftpUploadContent(
+	sftp: SFTPWrapper,
+	source: Buffer | Readable,
+	targetPath: string,
+	options: SftpUploadOptions,
+): Promise<SftpUploadResult> {
+	try {
+		return await writeUpload(sftp, source, targetPath, options);
+	} finally {
+		if (!Buffer.isBuffer(source) && !source.destroyed) source.destroy();
+	}
+}
+
+async function writeUpload(
 	sftp: SFTPWrapper,
 	source: Buffer | Readable,
 	targetPath: string,
@@ -342,6 +353,9 @@ export async function sftpUploadContent(
 		if (!options.overwrite) {
 			throw new NodeFailure('SSH-025', `Remote file "${cleanPath}" already exists and Overwrite is disabled.`);
 		}
+		if (!options.atomic && isSymlinkFromStats(existing)) {
+			throw new NodeFailure('SSH-042', 'Direct uploads cannot overwrite a symbolic link.');
+		}
 	}
 
 	const parentDir = path.posix.dirname(cleanPath);
@@ -359,10 +373,15 @@ export async function sftpUploadContent(
 		});
 	}
 
-	const writeStream = sftp.createWriteStream(
-		writeTarget,
-		options.mode !== undefined ? { mode: options.mode } : undefined,
-	);
+	const mode = options.mode ?? (existing && !isSymlinkFromStats(existing) && existing.mode !== undefined
+		? existing.mode & 0o777
+		: 0o600);
+	const writeStream = sftp.createWriteStream(writeTarget, {
+		flags: options.atomic || !options.overwrite ? 'wx' : 'w',
+		mode: options.atomic ? 0o600 : mode,
+	});
+	let opened = false;
+	writeStream.once('open', () => { opened = true; });
 	const closePromise = once(writeStream, 'close');
 	// Prevent unhandled rejection if pipeline fails before awaiting closePromise
 	closePromise.catch(() => {});
@@ -371,8 +390,12 @@ export async function sftpUploadContent(
 		await pipeline(readable, writeStream);
 		await closePromise;
 
-		if (options.mode !== undefined) {
-			await sftpVoidCall((cb) => sftp.chmod(writeTarget, options.mode!, cb));
+		if (options.mode !== undefined || (options.atomic && mode !== 0o600)) {
+			await sftpVoidCall((cb) => sftp.chmod(writeTarget, mode, cb));
+		}
+		const saved = await sftpStatOptional(sftp, writeTarget, false);
+		if (!saved || saved.mode === undefined || (saved.mode & 0o7777) !== mode) {
+			throw new NodeFailure('SSH-043', 'Could not verify the uploaded file permissions.');
 		}
 
 		if (options.atomic) {
@@ -383,7 +406,7 @@ export async function sftpUploadContent(
 			}
 		}
 	} catch (error) {
-		if (options.atomic) {
+		if (options.atomic && opened) {
 			await sftpVoidCall((cb) => sftp.unlink(writeTarget, cb)).catch(() => {});
 		}
 		throw error;
@@ -408,24 +431,16 @@ export async function sftpListEntries(
 	const results: SftpListEntry[] = [];
 	const visitedDirs = new Set<string>();
 
-	const resolveCanonicalDir = async (dirPath: string): Promise<string> => {
-		try {
-			return await sftpCall<string>((cb) => sftp.realpath(dirPath, cb));
-		} catch {
-			return dirPath;
-		}
-	};
-
 	const walk = async (dirPath: string): Promise<void> => {
 		if (options.recursive && options.followSymlinks) {
-			const canonical = await resolveCanonicalDir(dirPath);
+			const canonical = await canonicalDirectory(sftp, dirPath);
 			if (visitedDirs.has(canonical)) {
 				return;
 			}
 			visitedDirs.add(canonical);
 		}
 		const rawEntries = await sftpCall<FileEntryWithStats[]>((cb) => sftp.readdir(dirPath, cb));
-		const sorted = [...rawEntries].sort((a, b) => a.filename.localeCompare(b.filename));
+		const sorted = rawEntries.sort((a, b) => a.filename.localeCompare(b.filename));
 
 		for (const entry of sorted) {
 			if (entry.filename === '.' || entry.filename === '..') {
@@ -440,7 +455,8 @@ export async function sftpListEntries(
 				}
 			}
 
-			const type = entryTypeFromStats(stats, entry.longname);
+			const longname = stats === entry.attrs ? entry.longname : undefined;
+			const type = entryTypeFromStats(stats, longname);
 			results.push({
 				name: entry.filename,
 				path: fullPath,
@@ -449,7 +465,7 @@ export async function sftpListEntries(
 				modifyTime: new Date((stats.mtime ?? 0) * 1000).toISOString(),
 				accessTime: new Date((stats.atime ?? 0) * 1000).toISOString(),
 				mode: formatModeOctal(stats.mode ?? 0),
-				rights: extractRights(stats.mode ?? 0, entry.longname),
+				rights: extractRights(stats.mode ?? 0, longname),
 				owner: stats.uid ?? 0,
 				group: stats.gid ?? 0,
 			});
@@ -464,15 +480,26 @@ export async function sftpListEntries(
 	return results;
 }
 
-/**
- * Deletes a file, symlink, or directory over SFTP (recursively when enabled).
- */
+async function canonicalDirectory(sftp: SFTPWrapper, dir: string): Promise<string> {
+	const resolved = await sftpCall<string>((cb) => sftp.realpath(dir, cb)).catch(() => '');
+	if (!resolved || !path.posix.isAbsolute(resolved)) {
+		throw new NodeFailure('SSH-044', 'The server could not confirm the remote directory path.');
+	}
+	return path.posix.normalize(resolved).replace(/\/+$/, '') || '/';
+}
+
 export async function sftpDeletePath(
 	sftp: SFTPWrapper,
 	remotePath: string,
 	recursive: boolean,
 ): Promise<SftpDeleteResult> {
-	const cleanPath = normalizeRemotePath(remotePath, 'Remote Path');
+	const cleanPath = normalizeRemotePath(remotePath, 'Remote Path').replace(/\/+$/, '') || '/';
+	if (cleanPath === '/') {
+		throw new NodeFailure('SSH-027', 'Refusing to delete remote root directory "/".');
+	}
+	if (cleanPath === '.' || cleanPath === '..' || cleanPath.startsWith('../')) {
+		throw new NodeFailure('SSH-045', 'Refusing to delete the working directory or a parent path.');
+	}
 	const targetStat = await sftpStatOptional(sftp, cleanPath, false);
 	if (!targetStat) {
 		throw new NodeFailure('SSH-026', `Remote path "${cleanPath}" does not exist.`);
@@ -483,24 +510,32 @@ export async function sftpDeletePath(
 		return { deleted: true, path: cleanPath, type: 'file' };
 	}
 
-	const normalizedDir = cleanPath.replace(/\/+$/, '') || '/';
-	if (normalizedDir === '/') {
-		throw new NodeFailure('SSH-027', 'Refusing to delete remote root directory "/".');
-	}
-
 	if (!recursive) {
-		await sftpVoidCall((cb) => sftp.rmdir(normalizedDir, cb));
-		return { deleted: true, path: normalizedDir, type: 'directory' };
+		await sftpVoidCall((cb) => sftp.rmdir(cleanPath, cb));
+		return { deleted: true, path: cleanPath, type: 'directory' };
 	}
 
+	const root = await canonicalDirectory(sftp, cleanPath);
+	const working = await canonicalDirectory(sftp, '.');
+	if (root === '/' || root === working || working.startsWith(root + '/')) {
+		throw new NodeFailure('SSH-045', 'Refusing to delete the working directory or a parent path.');
+	}
 	const removeDirRecursive = async (dir: string): Promise<void> => {
+		if (await canonicalDirectory(sftp, dir) !== dir) {
+			throw new NodeFailure('SSH-046', 'The directory changed during recursive deletion.');
+		}
 		const entries = await sftpCall<FileEntryWithStats[]>((cb) => sftp.readdir(dir, cb));
 		for (const entry of entries) {
 			if (entry.filename === '.' || entry.filename === '..') {
 				continue;
 			}
+			if (!entry.filename || entry.filename.includes('/')) {
+				throw new NodeFailure('SSH-047', 'The server returned an invalid directory entry.');
+			}
 			const childPath = `${dir}/${entry.filename}`;
-			if (isDirectoryFromStats(entry.attrs) && !isSymlinkFromStats(entry.attrs)) {
+			const child = await sftpStatOptional(sftp, childPath, false);
+			if (!child) continue;
+			if (isDirectoryFromStats(child) && !isSymlinkFromStats(child)) {
 				await removeDirRecursive(childPath);
 			} else {
 				await sftpVoidCall((cb) => sftp.unlink(childPath, cb));
@@ -509,8 +544,8 @@ export async function sftpDeletePath(
 		await sftpVoidCall((cb) => sftp.rmdir(dir, cb));
 	};
 
-	await removeDirRecursive(normalizedDir);
-	return { deleted: true, path: normalizedDir, type: 'directory' };
+	await removeDirRecursive(root);
+	return { deleted: true, path: cleanPath, type: 'directory' };
 }
 
 /**

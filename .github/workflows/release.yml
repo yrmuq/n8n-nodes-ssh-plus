@@ -23,12 +23,11 @@ permissions:
   contents: write
   actions: write
   pull-requests: read
-  pages: write
   id-token: write
 
 jobs:
   release:
-    uses: yrmuq/.github/.github/workflows/release.yml@main
+    uses: yrmuq/.github/.github/workflows/npm-release.yml@main
     with:
       bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
       npm_recovery_run: ${{ inputs.npm_recovery_run || '' }}

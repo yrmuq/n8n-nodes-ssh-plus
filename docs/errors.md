@@ -42,3 +42,14 @@
 | `SSH-038` | The SFTP channel could not be opened. |
 | `SSH-039` | An SFTP operation failed. |
 | `SSH-040` | An n8n input, expression, or output operation failed. |
+| `SSH-041` | The server rejected a rename with an existing destination. |
+| `SSH-042` | A direct upload would follow a symbolic link. |
+| `SSH-043` | The server did not confirm the requested file permissions. |
+| `SSH-044` | The server could not confirm the canonical directory path. |
+| `SSH-045` | Recursive deletion could affect the working directory or a parent path. |
+| `SSH-046` | A directory path changed during recursive deletion. |
+| `SSH-047` | A directory entry returned by the server has an invalid name. |
+| `SSH-048` | The combined standard output and error streams exceeded 16 MiB. |
+| `SSH-049` | The remote command exceeded its timeout. |
+| `SSH-050` | The channel closed without an exit status or signal. |
+| `SSH-051` | n8n cancelled the execution. |

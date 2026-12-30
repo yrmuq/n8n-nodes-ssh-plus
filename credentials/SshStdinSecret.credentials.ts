@@ -1,3 +1,4 @@
+import { credentialLabel, credentialName } from '../nodes/identity';
 import type { ICredentialType, INodeProperties } from 'n8n-workflow';
 
 /**
@@ -5,13 +6,13 @@ import type { ICredentialType, INodeProperties } from 'n8n-workflow';
  * SSH command over stdin.
  */
 export class SshStdinSecret implements ICredentialType {
-	name = 'sshPlusPassword';
+	name = credentialName;
 
-	displayName = 'SSH+ Password';
+	displayName = credentialLabel;
 
 	icon = 'file:sshStdinSecret.svg' as const;
 
-	documentationUrl = 'ssh';
+	documentationUrl = 'https://github.com/yrmuq/n8n-nodes-ssh-plus#readme';
 
 	properties: INodeProperties[] = [
 		{
@@ -24,7 +25,7 @@ export class SshStdinSecret implements ICredentialType {
 			default: '',
 			required: true,
 			description:
-				'Single-line secret passed via stdin (followed by a single newline). Empty values and embedded newlines are rejected.',
+				'Single-line secret sent via stdin. Values under four characters are masked only as separate words. Use a longer value to protect embedded matches.',
 		},
 	];
 }

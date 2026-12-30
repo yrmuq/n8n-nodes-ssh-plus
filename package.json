@@ -19,10 +19,13 @@
   "scripts": {
     "build": "tsc && node -e \"const fs=require('fs'),path=require('path'); for (const [s,d] of [['credentials/sshStdinSecret.svg','dist/credentials/sshStdinSecret.svg'],['nodes/SshWithSecretStdin/sshWithSecretStdin.svg','dist/nodes/SshWithSecretStdin/sshWithSecretStdin.svg'],['nodes/SshWithSecretStdin/SshWithSecretStdin.node.json','dist/nodes/SshWithSecretStdin/SshWithSecretStdin.node.json']]) { fs.mkdirSync(path.dirname(d),{recursive:true}); fs.copyFileSync(s,d); }\"",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "prebuild": "node -e \"require('node:fs').rmSync('dist/n8n-nodes-ssh-plus.tar.gz',{force:true})\""
   },
   "files": [
-    "dist"
+    "dist",
+    "assets",
+    "examples"
   ],
   "n8n": {
     "n8nNodesApiVersion": 1,
@@ -37,7 +40,7 @@
     "node-ssh": "^14.0.0"
   },
   "peerDependencies": {
-    "n8n-workflow": ">=1.0.0"
+    "n8n-workflow": ">=2.50.16"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
@@ -45,5 +48,13 @@
     "n8n-workflow": "^3.5.3",
     "ssh2": "^1.17.0",
     "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "overrides": {
+    "@n8n/utils": {
+      "semver": "7.8.6"
+    }
   }
 }
