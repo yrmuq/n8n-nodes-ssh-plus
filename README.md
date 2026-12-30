@@ -9,6 +9,11 @@
 
 ---
 
+> [!NOTE]
+> Before updating, check workflows that rely on replacing existing files, changing permissions on existing folders, or returning more than 16 MiB of command output. See Configuration below.
+
+---
+
 SSH+ is a community node for n8n. It runs commands and performs SFTP file operations using `node-ssh` and `ssh2`. Commands can consume a stored secret through standard input or an environment variable, with redaction applied to the returned output.
 
 <p align="center">
@@ -40,6 +45,10 @@ SSH+ is a community node for n8n. It runs commands and performs SFTP file operat
 | `Host Key Fingerprint` | Provide the OpenSSH `SHA256:<base64>` digest or 64 hexadecimal characters to verify the server's host key. |
 | Timeouts | Configure the SSH handshake, command, or SFTP operation timeout in seconds. |
 
+Command output is limited to 16 MiB across both streams. Leading and trailing whitespace is trimmed after masking. Values shorter than four characters are masked as separate words. Cancellation stops new operations and requests termination of the running command. The server may continue running it.
+
+New files are private by default. Replacement keeps the ordinary permission bits unless you specify a mode. Atomic replacement creates a new file and may change its owner, group, or extra access rules. Atomic replacement fails if the server refuses a safe rename. Direct uploads can leave incomplete files on failure. Creating a folder that already exists with automatic parent creation enabled returns `created: false` and leaves its access unchanged. Recursive deletion refuses the working directory and its parents. A final symbolic link is removed without following it.
+
 See the [encrypted 7-Zip workflow example](examples/7z-setup.md) for a command that reads its secret from standard input.
 
 </details>
@@ -47,6 +56,8 @@ See the [encrypted 7-Zip workflow example](examples/7z-setup.md) for a command t
 ---
 
 ## Installation & Usage
+
+Use Node.js 22 or later with an n8n installation that provides `n8n-workflow` 2.50.16 or later. Test development archives in a separate n8n instance. Drafts install under `@yrmuq/n8n-nodes-ssh-plus-dev` and use separate `SSH+ dev` and `SSH+ Password dev` entries.
 
 ### Release Scheme
 

@@ -1,5 +1,7 @@
+import { credentialName, displayName, nodeName } from '../identity';
 import { NodeFailure, formatFailure } from './errors';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { Readable } from 'node:stream';
 import type {
 	IExecuteFunctions,
@@ -26,6 +28,7 @@ import {
 	buildRemoteCommand,
 	buildRemoteCommandErrorMessage,
 	buildSshConnectConfig,
+	executeBoundedCommand,
 	expandSecretsForRedaction,
 	parseOptionalSha256Fingerprint,
 	parseOptionalTimeoutSeconds,
@@ -52,8 +55,8 @@ const FILE_OPERATIONS = new Set([
  */
 export class SshWithSecretStdin implements INodeType {
 	description: INodeTypeDescription = {
-		displayName: 'SSH+',
-		name: 'sshPlus',
+		displayName,
+		name: nodeName,
 		icon: 'file:sshWithSecretStdin.svg',
 		group: ['input'],
 		version: 1,
@@ -61,7 +64,7 @@ export class SshWithSecretStdin implements INodeType {
 		description:
 			'Execute SSH commands (with optional stdin / $SSH_SECRET secret injection) and manage files over SFTP',
 		defaults: {
-			name: 'SSH+',
+			name: displayName,
 		},
 		inputs: [NodeConnectionTypes.Main],
 		outputs: [NodeConnectionTypes.Main],
@@ -87,7 +90,7 @@ export class SshWithSecretStdin implements INodeType {
 				},
 			},
 			{
-				name: 'sshPlusPassword',
+				name: credentialName,
 				required: true,
 				displayName: 'Password',
 				displayOptions: {
@@ -601,21 +604,15 @@ export class SshWithSecretStdin implements INodeType {
 		}
 
 		const sshCredentialName = authentication === 'password' ? 'sshPassword' : 'sshPrivateKey';
-		let sshCredentials: Record<string, unknown>;
-		try {
-			sshCredentials = await this.getCredentials(sshCredentialName);
-		} catch (error) {
-			throw new NodeOperationError(this.getNode(), formatFailure(error, 'Could not load the SSH credential.', 'SSH-034'));
-		}
-		const baseSecretsToRedact = expandSecretsForRedaction(undefined, sshCredentials);
-
-		let cachedStdinSecret: string | undefined;
-		let cachedSecretsToRedact = baseSecretsToRedact;
+		const signal = this.getExecutionCancelSignal?.();
+		const checkCancellation = () => {
+			if (signal?.aborted) throw new NodeOperationError(this.getNode(), '[SSH-051] Execution cancelled.');
+		};
 
 		const returnItems: INodeExecutionData[] = [];
 		let ssh: NodeSSH | undefined;
 		let sftp: SFTPWrapper | undefined;
-		let activeConnKey: string | undefined;
+		let activeConnKey: unknown[] | undefined;
 
 		const closeConnections = (): void => {
 			if (sftp) {
@@ -638,36 +635,49 @@ export class SshWithSecretStdin implements INodeType {
 		};
 
 		const ensureConnected = async (
-			connKey: string,
+			connKey: unknown[],
 			connectConfig: Parameters<NodeSSH['connect']>[0],
 			onPhase: (code: string) => void,
 		): Promise<NodeSSH> => {
-			if (ssh && activeConnKey === connKey && ssh.isConnected()) {
+			checkCancellation();
+			if (ssh && isDeepStrictEqual(activeConnKey, connKey) && ssh.isConnected()) {
 				return ssh;
 			}
 			closeConnections();
 			const nextSsh = new NodeSSH();
 			onPhase('SSH-036');
-			await nextSsh.connect(connectConfig);
 			ssh = nextSsh;
+			await nextSsh.connect(connectConfig);
+			checkCancellation();
 			activeConnKey = connKey;
 			return nextSsh;
 		};
 
+		// Let node-ssh send the command's termination signal before closing its transport.
+		const cancel = () => queueMicrotask(closeConnections);
+		signal?.addEventListener('abort', cancel, { once: true });
 		try {
 			for (let i = 0; i < items.length; i++) {
+				checkCancellation();
 				let hostKeyMismatch = false;
 				let failureCode = 'SSH-040';
-				let activeSecrets = cachedSecretsToRedact;
+				let activeSecrets: string[] = [];
 
 				try {
+					const sshCredentials = await this.getCredentials(sshCredentialName, i).catch(() => {
+						throw new NodeFailure('SSH-034', 'Could not load the SSH credential.');
+					});
+					activeSecrets = expandSecretsForRedaction(undefined, sshCredentials);
 					const rawFingerprint = this.getNodeParameter('options.hostKeyFingerprint', i, '');
 					const expectedHostDigest = parseOptionalSha256Fingerprint(rawFingerprint);
 					const readyTimeoutMs = parseOptionalTimeoutSeconds(
 						this.getNodeParameter('options.connectionTimeout', i, 20),
 						'Connection Timeout (Seconds)',
 					);
-					const connKey = `${expectedHostDigest ? expectedHostDigest.toString('hex') : ''}:${readyTimeoutMs ?? ''}`;
+					const connKey = [
+						expectedHostDigest, readyTimeoutMs, sshCredentials.host, sshCredentials.port,
+						sshCredentials.username, sshCredentials.password, sshCredentials.privateKey, sshCredentials.passphrase,
+					];
 
 					if (resource === 'command') {
 						const operation = this.getNodeParameter('operation', i, 'execute') as string;
@@ -680,18 +690,11 @@ export class SshWithSecretStdin implements INodeType {
 						);
 						let stdinSecret: string | undefined;
 						if (enablePassword) {
-							if (cachedStdinSecret === undefined) {
-								failureCode = 'SSH-035';
-								const stdinCredentials = (await this.getCredentials('sshPlusPassword')) as Record<
-									string,
-									unknown
-								>;
-								activeSecrets = expandSecretsForRedaction(stdinCredentials.value, sshCredentials);
-								cachedSecretsToRedact = activeSecrets;
-								cachedStdinSecret = validateStdinSecret(stdinCredentials.value);
-								failureCode = 'SSH-040';
-							}
-							stdinSecret = cachedStdinSecret;
+							const stdinCredentials = await this.getCredentials(credentialName, i).catch(() => {
+								throw new NodeFailure('SSH-035', 'Could not load the SSH+ Password credential.');
+							});
+							activeSecrets = expandSecretsForRedaction(stdinCredentials.value, sshCredentials);
+							stdinSecret = validateStdinSecret(stdinCredentials.value);
 						}
 
 						const command = this.getNodeParameter('command', i) as string;
@@ -735,7 +738,7 @@ export class SshWithSecretStdin implements INodeType {
 							failureCode = code;
 						});
 
-						const execOptions: SSHExecCommandOptions = {};
+						const execOptions: SSHExecCommandOptions = { signal };
 						if (stdinSecret !== undefined) {
 							execOptions.stdin = `${stdinSecret}\n`;
 						}
@@ -751,11 +754,12 @@ export class SshWithSecretStdin implements INodeType {
 								? buildRemoteCommand(command, secretMode as 'stdin' | 'env')
 								: command;
 						failureCode = 'SSH-037';
-						const result = await activeSsh.execCommand(remoteCommand, execOptions);
+						const result = await executeBoundedCommand(activeSsh, remoteCommand, execOptions);
+						checkCancellation();
 
 						if (result.code !== 0) {
 							throw new NodeFailure(
-								result.signal ? 'SSH-032' : 'SSH-031',
+								result.signal ? 'SSH-032' : result.code === null ? 'SSH-050' : 'SSH-031',
 								buildRemoteCommandErrorMessage(result.code, result.signal, {
 									stdout: result.stdout,
 									stderr: result.stderr,
@@ -769,8 +773,8 @@ export class SshWithSecretStdin implements INodeType {
 						returnItems.push({
 							json: {
 								exitCode: 0,
-								stdout: redactSecrets(result.stdout, activeSecrets),
-								stderr: redactSecrets(result.stderr, activeSecrets),
+								stdout: redactSecrets(result.stdout, activeSecrets).trim(),
+								stderr: redactSecrets(result.stderr, activeSecrets).trim(),
 							},
 							pairedItem: {
 								item: i,
@@ -800,25 +804,25 @@ export class SshWithSecretStdin implements INodeType {
 						const activeSsh = await ensureConnected(connKey, connectConfig, (code) => {
 							failureCode = code;
 						});
-						if (!sftp) {
-							failureCode = 'SSH-038';
-							const nextSftp = await activeSsh.requestSFTP();
-							nextSftp.once('close', () => {
-								if (sftp === nextSftp) {
-									sftp = undefined;
-								}
-							});
-							nextSftp.once('end', () => {
-								if (sftp === nextSftp) {
-									sftp = undefined;
-								}
-							});
-							sftp = nextSftp;
-						}
-						failureCode = 'SSH-039';
-						const activeSftp = sftp;
 
 						const runSftp = async (): Promise<INodeExecutionData[]> => {
+							checkCancellation();
+							if (!sftp) {
+								failureCode = 'SSH-038';
+								const nextSftp = await activeSsh.requestSFTP();
+								if (ssh !== activeSsh || signal?.aborted) {
+									nextSftp.end();
+									return [];
+								}
+								const forget = () => {
+									if (sftp === nextSftp) sftp = undefined;
+								};
+								nextSftp.once('close', forget);
+								nextSftp.once('end', forget);
+								sftp = nextSftp;
+							}
+							failureCode = 'SSH-039';
+							const activeSftp = sftp;
 							if (operation === 'upload') {
 								const useBinary = Boolean(this.getNodeParameter('binaryData', i, true));
 								const remotePath = this.getNodeParameter('path', i, '') as string;
@@ -831,7 +835,7 @@ export class SshWithSecretStdin implements INodeType {
 								const mode = parseOptionalOctalMode(this.getNodeParameter('options.mode', i, ''));
 
 								let source: Buffer | Readable;
-								let fallbackFileName = explicitFileName.trim() || undefined;
+								let targetPath: string;
 
 								if (useBinary) {
 									const binaryPropertyName = this.getNodeParameter(
@@ -840,18 +844,20 @@ export class SshWithSecretStdin implements INodeType {
 										'data',
 									) as string;
 									const binaryMetadata = this.helpers.assertBinaryData(i, binaryPropertyName);
-									if (!fallbackFileName && binaryMetadata.fileName) {
-										fallbackFileName = binaryMetadata.fileName;
-									}
+									targetPath = resolveUploadTargetPath(remotePath, explicitFileName.trim() || binaryMetadata.fileName);
 									source = binaryMetadata.id
 										? await this.helpers.getBinaryStream(binaryMetadata.id)
 										: await this.helpers.getBinaryDataBuffer(i, binaryPropertyName);
 								} else {
+									targetPath = resolveUploadTargetPath(remotePath, explicitFileName);
 									const fileContent = this.getNodeParameter('fileContent', i, '') as string;
 									source = Buffer.from(fileContent, 'utf8');
 								}
 
-								const targetPath = resolveUploadTargetPath(remotePath, fallbackFileName);
+								if (ssh !== activeSsh || signal?.aborted) {
+									if (!Buffer.isBuffer(source)) source.destroy();
+									return [];
+								}
 								const uploadResult = await sftpUploadContent(activeSftp, source, targetPath, {
 									overwrite,
 									createDirectories,
@@ -893,7 +899,13 @@ export class SshWithSecretStdin implements INodeType {
 
 								const outputFileName = explicitFileName || path.posix.basename(remotePath) || 'file';
 								const readStream = activeSftp.createReadStream(remotePath);
-								const prepared = await this.helpers.prepareBinaryData(readStream, outputFileName);
+								let prepared;
+								try {
+									prepared = await this.helpers.prepareBinaryData(readStream, outputFileName);
+								} catch (error) {
+									readStream.destroy();
+									throw error;
+								}
 								return [
 									{
 										json: {
@@ -976,10 +988,13 @@ export class SshWithSecretStdin implements INodeType {
 							operationTimeoutMs,
 							closeConnections,
 							'SFTP operation',
+							signal,
 						);
-						returnItems.push(...sftpResults);
+						checkCancellation();
+						for (const result of sftpResults) returnItems.push(result);
 					}
 				} catch (error) {
+					checkCancellation();
 					if (
 						hostKeyMismatch ||
 						failureCode === 'SSH-036' ||
@@ -1017,6 +1032,7 @@ export class SshWithSecretStdin implements INodeType {
 				}
 			}
 		} finally {
+			signal?.removeEventListener('abort', cancel);
 			closeConnections();
 		}
 

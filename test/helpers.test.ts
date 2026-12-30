@@ -1,20 +1,24 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
+import type { NodeSSH, SSHExecCommandOptions } from 'node-ssh';
 import type { FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2';
 import {
 	normalizeRemotePath,
 	parseOptionalOctalMode,
 	resolveUploadTargetPath,
 	sftpCreateDirectory,
+	sftpDeletePath,
 	sftpListEntries,
+	sftpRenamePath,
 	sftpUploadContent,
 } from '../nodes/SshWithSecretStdin/sftpHelpers';
 import {
 	buildRemoteCommand,
 	buildRemoteCommandErrorMessage,
 	buildSshConnectConfig,
+	executeBoundedCommand,
 	expandSecretsForRedaction,
 	formatPemBlock,
 	parseOptionalSha256Fingerprint,
@@ -223,6 +227,25 @@ describe('sanitizeErrorMessage and buildRemoteCommandErrorMessage', () => {
 });
 
 describe('expandSecretsForRedaction, redactSecrets, and buildRemoteCommand', () => {
+	it('masks short values in text while keeping unrelated words and numbers intact', () => {
+		const secrets = expandSecretsForRedaction('a.b', { password: '1' });
+		assert.equal(redactSecrets('key=a.b id=1 num=101 aXb', secrets), 'key=[REDACTED] id=[REDACTED] num=101 aXb');
+		assert.equal(redactSecrets('password=' + Buffer.from('a.b').toString('base64'), secrets), 'password=[REDACTED]');
+	});
+
+	it('rejects large combined output as it arrives, before collecting all of it', async () => {
+		const client = {
+			execCommand: async (_command: string, opts: SSHExecCommandOptions) => {
+				assert.equal(opts.noBuffer, true);
+				const chunk = Buffer.alloc(1024 * 1024);
+				for (let i = 0; i < 16; i++) opts.onStdout!(chunk);
+				opts.onStderr!(Buffer.from('x'));
+				assert.fail('Output should have been stopped');
+			},
+		} as unknown as NodeSSH;
+		await assert.rejects(executeBoundedCommand(client, 'demo', {}), { code: 'SSH-048' });
+	});
+
 	it('redacts full user:pass, password suffix, and base64 Basic auth longest-first without breaking paths', () => {
 		const secrets = expandSecretsForRedaction('admin:strongpassword', { password: 'sshLoginPw' });
 		const input =
@@ -287,6 +310,8 @@ describe('timeout and SFTP path/mode helpers', () => {
 		assert.throws(() => normalizeRemotePath('   '));
 
 		assert.equal(resolveUploadTargetPath('/uploads/', 'backup.7z'), '/uploads/backup.7z');
+		assert.equal(resolveUploadTargetPath('/uploads/', 'folder\\notes.txt'), '/uploads/notes.txt');
+		assert.throws(() => resolveUploadTargetPath('/uploads/', 'folder\\'));
 		assert.equal(resolveUploadTargetPath('/uploads/exact.7z', 'ignored.7z'), '/uploads/exact.7z');
 		assert.throws(() => resolveUploadTargetPath('/uploads/'));
 
@@ -417,5 +442,102 @@ describe('timeout and SFTP path/mode helpers', () => {
 			{ path: '/parent/child/target', hasMode: true },
 		]);
 		assert.deepEqual(chmodCalls, [{ path: '/parent/child/target', mode: 0o750 }]);
+		assert.deepEqual(await sftpCreateDirectory(dirSftp, '/parent/child/target', true, 0o700),
+			{ created: false, path: '/parent/child/target' });
+		assert.equal(chmodCalls.length, 1);
+	});
+});
+
+describe('SFTP file preservation', () => {
+	it('never deletes a destination after a failed move, including a failed upload swap', async () => {
+		const removed: string[] = [];
+		const mode = 0o100600;
+		const sftp = {
+			lstat: (_p: string, cb: Function) => cb(null, { mode }),
+			ext_openssh_rename: (_a: string, _b: string, cb: Function) => cb({ code: 8 }),
+			rename: (_a: string, _b: string, cb: Function) => cb(new Error('rename failed')),
+			unlink: (p: string, cb: Function) => { removed.push(p); cb(); },
+			createWriteStream: (_path: string, opts: { flags: string; mode: number }) => {
+				assert.deepEqual(opts, { flags: 'wx', mode: 0o600 });
+				const stream = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+				queueMicrotask(() => stream.emit('open'));
+				return stream;
+			},
+		} as unknown as SFTPWrapper;
+		await assert.rejects(sftpRenamePath(sftp, '/missing', '/original', true), { code: 'SSH-041' });
+		assert.deepEqual(removed, []);
+		await assert.rejects(sftpUploadContent(sftp, Buffer.from('new'), '/original', {
+			atomic: true, overwrite: true, createDirectories: false,
+		}), { code: 'SSH-041' });
+		assert.equal(removed.length, 1);
+		assert.match(removed[0], /^\/\.original\.[a-f0-9]+\.tmp$/);
+	});
+
+	it('requires exclusive creation when overwrite is off and closes the source on early failure', async () => {
+		let exists = true;
+		const sftp = {
+			lstat: (_p: string, cb: Function) => exists ? cb(null, { mode: 0o100600 }) : cb({ code: 2 }),
+			createWriteStream: (_p: string, opts: { flags: string; mode: number }) => {
+				assert.deepEqual(opts, { flags: 'wx', mode: 0o600 });
+				throw new Error('Another writer created the file');
+			},
+		} as unknown as SFTPWrapper;
+		for (exists of [true, false]) {
+			const source = Readable.from('data');
+			await assert.rejects(sftpUploadContent(sftp, source, '/file', {
+				atomic: false, overwrite: false, createDirectories: false,
+			}), exists ? /already exists/ : /Another writer/);
+			assert.ok(source.destroyed);
+		}
+	});
+
+	it('preserves access on replacement and verifies the resulting mode', async () => {
+		for (const atomic of [true, false]) {
+			let mode = 0o640;
+			let moved = false;
+			const sftp = {
+				lstat: (_p: string, cb: Function) => cb(null, { mode: 0o100000 | mode }),
+				createWriteStream: (_p: string, opts: { mode: number }) => {
+					mode = opts.mode;
+					assert.equal(mode, atomic ? 0o600 : 0o640);
+					return new Writable({ write(_chunk, _enc, cb) { cb(); } });
+				},
+				chmod: (_p: string, value: number, cb: Function) => { mode = value; cb(); },
+				ext_openssh_rename: (_a: string, _b: string, cb: Function) => { moved = true; cb(); },
+			} as unknown as SFTPWrapper;
+			await sftpUploadContent(sftp, Buffer.from('new'), '/file', { atomic, overwrite: true, createDirectories: false });
+			assert.equal(mode, 0o640);
+			assert.equal(moved, atomic);
+		}
+	});
+
+	it('removes only the link with or without a trailing slash and refuses ambiguous directories', async () => {
+		const removed: string[] = [];
+		const sftp = {
+			lstat: (p: string, cb: Function) => cb(null, { mode: p === '/link' ? 0o120777 : 0o040755 }),
+			unlink: (p: string, cb: Function) => { removed.push(p); cb(); },
+			realpath: (p: string, cb: Function) => cb(null, p === '.' ? '/home/user' : p),
+			readdir: () => assert.fail('Unexpected recursive deletion'),
+		} as unknown as SFTPWrapper;
+		for (const name of ['/link', '/link/']) await sftpDeletePath(sftp, name, true);
+		for (const name of ['.', 'folder/..', '../', '/home', '/home/user/']) {
+			await assert.rejects(sftpDeletePath(sftp, name, true), { code: 'SSH-045' });
+		}
+		await assert.rejects(sftpDeletePath(sftp, '/', true), { code: 'SSH-027' });
+		assert.deepEqual(removed, ['/link', '/link']);
+	});
+
+	it('uses target metadata for followed links and stops walking when a path cannot be confirmed', async () => {
+		const sftp = {
+			readdir: (_p: string, cb: Function) => cb(null, [{
+				filename: 'link', longname: 'lrwxrwxrwx link', attrs: { mode: 0o120777 },
+			}]),
+			stat: (_p: string, cb: Function) => cb(null, { mode: 0o100600 }),
+			realpath: (_p: string, cb: Function) => cb(new Error('unsupported')),
+		} as unknown as SFTPWrapper;
+		const [entry] = await sftpListEntries(sftp, '/', { recursive: false, followSymlinks: true });
+		assert.equal(entry.type, '-');
+		assert.equal(entry.rights, 'rw-------');
+		await assert.rejects(sftpListEntries(sftp, '/', { recursive: true, followSymlinks: true }), { code: 'SSH-044' });
 	});
 });
